@@ -112,7 +112,7 @@ hyper = { workspace = true, features = ["client", "server", "http1"], optional =
 hyper-util = { workspace = true, features = ["tokio"], optional = true }
 http-body-util = { workspace = true, optional = true }
 ipnet = { workspace = true, features = ["json"], optional = true }
-tun-rs = { workspace = true, features = ["async_tokio", "async_framed"], optional = true }
+tun-rs = { workspace = true, features = ["async_tokio", "async_framed", "address-management"], optional = true }
 dashmap = { workspace = true, optional = true }
 hickory-proto = { workspace = true, optional = true }
 crossbeam-queue = { workspace = true, features = ["std"], optional = true }
