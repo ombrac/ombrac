@@ -320,3 +320,43 @@ async fn socks_udp_associate_relays_datagram() -> io::Result<()> {
     let _ = shutdown.send(());
     Ok(())
 }
+
+/// A datagram too large for the tunnel is dropped, as an oversized packet would
+/// be on any network path. The association must keep relaying later datagrams.
+#[tokio::test]
+#[ntest::timeout(60000)]
+async fn socks_udp_oversized_datagram_keeps_association() -> io::Result<()> {
+    let (proxy_addr, shutdown) = build_socks_proxy().await;
+    let target = UdpSocket::bind("127.0.0.1:0").await?;
+
+    let mut control = TcpStream::connect(proxy_addr).await?;
+    negotiate_no_auth(&mut control).await?;
+    control
+        .write_all(&[SOCKS5_VERSION, CMD_ASSOCIATE, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0])
+        .await?;
+    let mut reply = [0u8; 10];
+    control.read_exact(&mut reply).await?;
+    assert_eq!(reply[1], 0x00, "associate should succeed");
+    let relay_port = u16::from_be_bytes([reply[8], reply[9]]);
+
+    let client_udp = UdpSocket::bind("127.0.0.1:0").await?;
+    let mut header = vec![0x00, 0x00, 0x00, ATYP_IPV4, 127, 0, 0, 1];
+    header.extend_from_slice(&target.local_addr()?.port().to_be_bytes());
+
+    for payload in [vec![7u8; 3000], b"still-alive".to_vec()] {
+        let datagram = [header.as_slice(), payload.as_slice()].concat();
+        client_udp
+            .send_to(&datagram, ("127.0.0.1", relay_port))
+            .await?;
+    }
+
+    let mut buf = vec![0u8; 4096];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(5), target.recv_from(&mut buf))
+        .await
+        .expect("association stopped relaying after an oversized datagram")?;
+    assert_eq!(&buf[..n], b"still-alive");
+
+    drop(control);
+    let _ = shutdown.send(());
+    Ok(())
+}

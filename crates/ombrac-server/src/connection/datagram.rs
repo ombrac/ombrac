@@ -1,5 +1,5 @@
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -39,7 +39,7 @@ pub(crate) struct DatagramTunnel<C: Connection> {
     connection: Arc<C>,
     shutdown: CancellationToken,
     sessions: Cache<u64, Arc<DatagramSession>>,
-    dns_cache: Cache<Bytes, SocketAddr>,
+    dns_cache: Cache<Bytes, IpAddr>,
     reassembler: Arc<UdpReassembler>,
     semaphore: Arc<Semaphore>,
     metrics: Metrics,
@@ -105,7 +105,7 @@ impl<C: Connection> DatagramTunnel<C> {
             .build()
     }
 
-    fn create_dns_cache() -> Cache<Bytes, SocketAddr> {
+    fn create_dns_cache() -> Cache<Bytes, IpAddr> {
         Cache::builder().time_to_idle(DNS_CACHE_TTL).build()
     }
 
@@ -358,7 +358,7 @@ impl<C: Connection> DownstreamHandler<C> {
 }
 
 async fn lookup_host(
-    dns_cache: &Cache<Bytes, SocketAddr>,
+    dns_cache: &Cache<Bytes, IpAddr>,
     address: &Address,
 ) -> io::Result<SocketAddr> {
     match address {
@@ -368,18 +368,18 @@ async fn lookup_host(
             let port = *port;
 
             // Try to get from cache first (fast path)
-            if let Some(addr) = dns_cache.get(domain).await {
-                return Ok(addr);
+            if let Some(ip) = dns_cache.get(domain).await {
+                return Ok(SocketAddr::new(ip, port));
             }
 
             // Use shared DNS resolver for DNS resolution
             let addr = dns::resolve_domain(domain, port).await?;
 
-            // Cache successful resolution
+            // Cache only the IP: the port belongs to the packet, not the domain.
             // Note: There's a race condition here where multiple tasks might resolve
             // the same domain concurrently, but that's acceptable - we'll just cache
             // the first successful result, and subsequent lookups will use the cache.
-            dns_cache.insert(domain.clone(), addr).await;
+            dns_cache.insert(domain.clone(), addr.ip()).await;
             Ok(addr)
         }
     }

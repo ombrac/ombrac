@@ -151,6 +151,8 @@ impl From<ConnectionError> for io::Error {
                 use quinn::SendDatagramError::*;
                 let kind = match error {
                     ConnectionLost(_) => io::ErrorKind::ConnectionReset,
+                    // Only this datagram is at fault; the connection is healthy.
+                    TooLarge => io::ErrorKind::InvalidInput,
                     _ => io::ErrorKind::Other,
                 };
                 io::Error::new(kind, error)
