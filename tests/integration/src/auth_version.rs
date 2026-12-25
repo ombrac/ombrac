@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use bytes::Bytes;
@@ -9,6 +10,7 @@ mod tests {
 
     use ombrac::codec::ClientMessage;
     use ombrac::protocol::{ClientHello, PROTOCOL_VERSION, Secret, ServerAuthResponse, encode};
+    use ombrac_server::config::ConnectionConfig;
     use ombrac_server::connection::ConnectionAcceptor;
     use ombrac_transport::{Connection, Initiator};
 
@@ -122,5 +124,32 @@ mod tests {
             ServerAuthResponse::Ok,
             "correct version + secret should be accepted"
         );
+    }
+
+    /// A client that connects but never opens the authentication stream must be
+    /// disconnected once the authentication timeout elapses.
+    #[tokio::test]
+    #[ntest::timeout(30000)]
+    async fn test_connection_without_auth_stream_times_out() {
+        let (initiator, acceptor) = mock_transport_pair();
+        let config = ConnectionConfig {
+            auth_timeout_secs: Some(1),
+            ..Default::default()
+        };
+
+        let (_shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        tokio::spawn(async move {
+            let acceptor =
+                ConnectionAcceptor::with_config(acceptor, random_secret(), Arc::new(config));
+            let _ = acceptor.accept_loop(shutdown_rx).await;
+        });
+
+        let conn = initiator.connect().await.unwrap();
+
+        // Fails only once the server drops its side of the connection.
+        let result = tokio::time::timeout(Duration::from_secs(5), conn.accept_bidirectional())
+            .await
+            .expect("server kept an unauthenticated connection past the auth timeout");
+        assert!(result.is_err());
     }
 }

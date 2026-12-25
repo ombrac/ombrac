@@ -292,7 +292,15 @@ async fn udp_relay_loop(
                     warn!("socks: dropping fragmented udp datagram");
                     continue;
                 }
-                session.send_to(packet.data, packet.address.into()).await?;
+                match session.send_to(packet.data, packet.address.into()).await {
+                    Ok(()) => {}
+                    // The datagram exceeds the tunnel's limit. Drop it, as a network
+                    // would an oversized packet, and keep the association alive.
+                    Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+                        warn!("socks: dropping oversized udp datagram: {err}");
+                    }
+                    Err(err) => return Err(err),
+                }
             }
         }
     }

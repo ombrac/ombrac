@@ -226,3 +226,31 @@ async fn test_udp_session_cleanup() -> io::Result<()> {
 
     Ok(())
 }
+
+/// Two ports on the same domain must each receive their own datagrams, even
+/// though the server caches the domain's DNS result.
+#[tokio::test]
+#[ntest::timeout(30000)]
+async fn test_udp_same_domain_different_ports() -> io::Result<()> {
+    let (client, _shutdown_tx, _) = setup_test_env().await;
+
+    // An IP literal sent as a domain resolves deterministically to IPv4.
+    let domain = "127.0.0.1";
+    let first = UdpSocket::bind("127.0.0.1:0").await?;
+    let second = UdpSocket::bind("127.0.0.1:0").await?;
+
+    let session = client.open_associate();
+    let mut buf = [0u8; 64];
+
+    for (socket, payload) in [(&first, "to-first"), (&second, "to-second")] {
+        let dest = Address::from((domain, socket.local_addr()?.port()));
+        session.send_to(payload.into(), dest).await?;
+
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buf))
+            .await
+            .unwrap_or_else(|_| panic!("{payload:?} did not reach its own port"))?;
+        assert_eq!(&buf[..n], payload.as_bytes());
+    }
+
+    Ok(())
+}

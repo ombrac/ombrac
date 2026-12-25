@@ -15,6 +15,7 @@ use futures::{SinkExt, StreamExt};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::{Semaphore, broadcast};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_util::codec::Framed;
 use tokio_util::sync::CancellationToken;
 #[cfg(feature = "tracing")]
@@ -87,14 +88,30 @@ impl<C: Connection> ClientConnectionProcessor<C> {
     ) -> io::Result<(A::AuthContext, C)> {
         let auth_timeout = Duration::from_secs(config.auth_timeout_secs());
 
+        // The client must open the control stream and send its hello before this
+        // deadline, otherwise an idle connection would hold a connection permit.
+        let hello_deadline = Instant::now() + auth_timeout;
+
         // Accept control stream
-        let mut control_stream = connection.accept_bidirectional().await.map_err(|e| {
-            io::Error::other(format!("failed to accept bidirectional stream: {}", e))
-        })?;
+        let mut control_stream =
+            tokio::time::timeout_at(hello_deadline, connection.accept_bidirectional())
+                .await
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "authentication timeout: client did not open a stream within {:?}",
+                            auth_timeout
+                        ),
+                    )
+                })?
+                .map_err(|e| {
+                    io::Error::other(format!("failed to accept bidirectional stream: {}", e))
+                })?;
         let mut control_frame = Framed::new(&mut control_stream, codec::length_codec());
 
         // Read and parse hello message
-        let hello = Self::read_hello_message(&mut control_frame, auth_timeout).await?;
+        let hello = Self::read_hello_message(&mut control_frame, hello_deadline).await?;
 
         #[cfg(feature = "tracing")]
         Self::trace_auth(&hello);
@@ -110,21 +127,18 @@ impl<C: Connection> ClientConnectionProcessor<C> {
     /// Reads and parses the hello message from the client.
     async fn read_hello_message(
         control_frame: &mut Framed<&mut <C as Connection>::Stream, codec::LengthDelimitedCodec>,
-        timeout: Duration,
+        deadline: Instant,
     ) -> io::Result<protocol::ClientHello>
     where
         C: Connection,
     {
-        // Read payload with timeout
-        let payload = tokio::time::timeout(timeout, control_frame.next())
+        // Read payload before the deadline
+        let payload = tokio::time::timeout_at(deadline, control_frame.next())
             .await
             .map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::TimedOut,
-                    format!(
-                        "authentication timeout: failed to receive hello message within {:?}",
-                        timeout
-                    ),
+                    "authentication timeout: failed to receive hello message in time",
                 )
             })?
             .ok_or_else(|| {
