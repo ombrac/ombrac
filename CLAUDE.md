@@ -38,6 +38,17 @@ cargo test -p tests-integration tcp_edge_cases
 cargo test --release
 ```
 
+### Benchmark
+
+```bash
+# Micro-benchmarks
+cargo bench -p benches
+
+# Real binaries over emulated networks, compared with other tunnels (Linux, root)
+# See benches/README.md
+sudo python3 benches/tunnel/run.py run --scenarios ocean --cases down-1 --repeats 3
+```
+
 ### iOS XCFramework
 
 ```bash

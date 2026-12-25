@@ -1,0 +1,64 @@
+# Benchmarks
+
+There are two kinds, for two different questions.
+
+| | Question | Where |
+|---|---|---|
+| Criterion benches | Did this change make a function slower? | `cargo bench -p benches` |
+| Tunnel benchmark | How fast are the real binaries on a real network, and compared with other tunnels? | `benches/tunnel/run.py` |
+
+## Tunnel benchmark
+
+Runs the release binaries in two Linux network namespaces joined by an emulated link, then sends traffic through their SOCKS5 port.
+
+It needs Linux on x86-64, root, Python 3.9+, `iproute2` and `openssl`. It does not need `tc netem`: `tunnel-bench netem` emulates the link with two TUN devices.
+
+```bash
+cargo build --release -p benches --bin tunnel-bench
+cargo build --release --features binary --bin ombrac-client --bin ombrac-server
+
+# Everything. Takes many hours, so pick a subset first.
+sudo python3 benches/tunnel/run.py run
+
+# A quick look
+sudo python3 benches/tunnel/run.py run --scenarios ocean --cases down-1 \
+    --subjects direct,ombrac,ombrac-8m --repeats 3 --secs 10
+
+python3 benches/tunnel/run.py report
+```
+
+Results are appended to `target/tunnel-bench/results.jsonl`. Runs already in that file are skipped, so an interrupted run can be resumed. Process logs are in `target/tunnel-bench/logs`.
+
+### Scenarios
+
+| Name | RTT | Jitter | Loss each way | Rate |
+|---|---|---|---|---|
+| `lan` | none added | none | none | unlimited |
+| `region` | 30 ms | none | none | 1 Gbit/s |
+| `ocean` | 150 ms | none | 0.1% | 1 Gbit/s |
+| `congested` | 200 ms | none | 1% | 200 Mbit/s |
+| `mobile` | 60 ms | ±10 ms each way | 2% | 50 Mbit/s |
+
+Packets queue for at most 100 ms and are dropped after that. Jitter never reorders packets, so a busy `mobile` link has an RTT closer to 70 ms.
+
+### Subjects
+
+| Name | What it is |
+|---|---|
+| `direct` | Plain TCP or UDP without a tunnel |
+| `quinn` | Bare QUIC streams, BBR, 8 MiB stream window. The gap to `ombrac-8m` is the cost of ombrac itself |
+| `ombrac` | Default settings |
+| `ombrac-8m` | 8 MiB stream window |
+| `hysteria2` | Hysteria 2 without a bandwidth setting, so it uses BBR and not Brutal |
+| `tuic`, `tuic-bbr` | TUIC as implemented by sing-box, with its default Cubic and with BBR |
+| `shadowsocks` | shadowsocks-rust, `2022-blake3-aes-128-gcm`, over TCP with the kernel's congestion control |
+
+The other tunnels are downloaded as pinned releases and checked against a SHA-256 hash.
+
+### Reading the results
+
+- Throughput is counted where the data arrives, after the warm-up.
+- Compare numbers from the same machine only, and check that `direct` is well above the tunnels.
+- On a machine with 8 or more cores, use `--cpus-client`, `--cpus-server` and `--cpus-tools` to keep the processes apart. With fewer cores they compete for CPU, which holds back every tunnel, most of all in `lan`.
+- `kernel_drops` in the results file counts packets lost inside the hosts instead of on the link. `tx_queue` should be 0. A high `udp_receive_buffer` means that the receiver could not keep up.
+- shadowsocks has no TLS handshake and runs over TCP, so its setup time is not directly comparable.
