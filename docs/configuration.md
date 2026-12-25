@@ -18,6 +18,14 @@ Any publicly trusted certificate works (e.g. Let's Encrypt via `certbot` or `acm
 
 For self-signed or private CA setups, generate a CA and sign a server certificate with it, then distribute the CA certificate to clients via `ca_cert`. Tools like [`rcgen`](https://github.com/rustls/rcgen) or `openssl` can automate this.
 
+## Flow-control windows
+
+A single stream cannot go faster than about `stream_receive_window / RTT`. With the default of 1.25 MB that is 100 Mbps at 100 ms and 50 Mbps at 200 ms. For fast, long-distance links, raise it on the **receiving** side: the client for downloads, the server for uploads.
+
+`send_window` applies to the **sending** side and must be at least as large as the window you want one stream to use.
+
+Larger windows cost memory. Each stream can hold up to `stream_receive_window` bytes that have not been read yet, so on a server with many clients set `receive_window` as well to cap the total per connection.
+
 ---
 
 ## Server
@@ -68,6 +76,9 @@ For self-signed or private CA setups, generate a CA and sign a server certificat
 | `idle_timeout` | integer | Idle timeout before closing connection (ms) | `30000` |
 | `keep_alive` | integer | Keep-alive interval (ms) | `8000` |
 | `max_streams` | integer | Max simultaneous bidirectional streams | `1000` |
+| `stream_receive_window` | integer | Per-stream receive window (bytes); see [Flow-control windows](#flow-control-windows) | `1250000` |
+| `receive_window` | integer | Receive window for the whole connection (bytes) | *(unlimited)* |
+| `send_window` | integer | Max unacknowledged bytes buffered for sending, whole connection | `10000000` |
 
 **`connection`**
 
@@ -154,6 +165,9 @@ For self-signed or private CA setups, generate a CA and sign a server certificat
 | `idle_timeout` | integer | Idle timeout before closing connection (ms) | `30000` |
 | `keep_alive` | integer | Keep-alive interval (ms) | `8000` |
 | `max_streams` | integer | Max simultaneous bidirectional streams | `100` |
+| `stream_receive_window` | integer | Per-stream receive window (bytes); see [Flow-control windows](#flow-control-windows) | `1250000` |
+| `receive_window` | integer | Receive window for the whole connection (bytes) | *(unlimited)* |
+| `send_window` | integer | Max unacknowledged bytes buffered for sending, whole connection | `10000000` |
 
 **`logging`**
 

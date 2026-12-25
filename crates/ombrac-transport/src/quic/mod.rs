@@ -91,6 +91,34 @@ impl TransportConfig {
         self.0.max_concurrent_bidi_streams(VarInt::try_from(value)?);
         Ok(self)
     }
+
+    /// Maximum bytes the peer may send on one stream before they are read.
+    /// Caps single-stream throughput at roughly `value / RTT`.
+    pub fn stream_receive_window(&mut self, value: u64) -> Result<&mut Self> {
+        self.0.stream_receive_window(window(value)?);
+        Ok(self)
+    }
+
+    /// Maximum bytes the peer may send across all streams of a connection
+    /// before they are read.
+    pub fn receive_window(&mut self, value: u64) -> Result<&mut Self> {
+        self.0.receive_window(window(value)?);
+        Ok(self)
+    }
+
+    /// Maximum unacknowledged bytes to buffer for sending on a connection.
+    pub fn send_window(&mut self, value: u64) -> Result<&mut Self> {
+        self.0.send_window(window(value)?.into_inner());
+        Ok(self)
+    }
+}
+
+/// A zero window would connect fine and then stall every transfer, so refuse it.
+fn window(value: u64) -> Result<VarInt> {
+    if value == 0 {
+        return Err(error::Error::InvalidWindow);
+    }
+    Ok(VarInt::try_from(value)?)
 }
 
 fn load_certificates(path: &Path) -> io::Result<Vec<CertificateDer<'static>>> {
@@ -207,5 +235,21 @@ impl crate::Connection for quinn::Connection {
 
     fn close(&self, error_code: u32, reason: &[u8]) {
         self.close(error_code.into(), reason);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flow_control_windows_reject_unusable_values() {
+        let too_large = VarInt::MAX.into_inner() + 1;
+        for value in [0, too_large] {
+            let mut config = TransportConfig::default();
+            assert!(config.stream_receive_window(value).is_err());
+            assert!(config.receive_window(value).is_err());
+            assert!(config.send_window(value).is_err());
+        }
     }
 }
