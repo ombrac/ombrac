@@ -3,7 +3,17 @@ use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
+/// Buffer each direction of a relay starts with. Most streams never need more.
 const DEFAULT_BUF_SIZE: usize = 8 * 1024;
+
+/// Size the buffer grows to while a stream keeps filling it. Every read and
+/// write is a system call or takes the lock of the QUIC connection, so bulk
+/// transfers are cheaper in large pieces.
+#[cfg(not(target_os = "ios"))]
+const MAX_BUF_SIZE: usize = 64 * 1024;
+// A network extension on iOS has about 50 MB for everything.
+#[cfg(target_os = "ios")]
+const MAX_BUF_SIZE: usize = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyBidirectionalStats {
@@ -26,15 +36,18 @@ where
         return Ok(0);
     }
 
+    let cancelled = token.cancelled();
+    tokio::pin!(cancelled);
+
     let mut copied = 0;
-    let mut buf = [0u8; DEFAULT_BUF_SIZE];
+    let mut buf = vec![0u8; DEFAULT_BUF_SIZE];
 
     loop {
         let bytes_read;
 
         tokio::select! {
             biased;
-            _ = token.cancelled() => {
+            _ = &mut cancelled => {
                 break;
             }
             result = read.read(&mut buf) => {
@@ -59,6 +72,10 @@ where
         }
 
         copied += bytes_read;
+
+        if bytes_read == buf.len() && buf.len() < MAX_BUF_SIZE {
+            buf = vec![0u8; buf.len() * 2];
+        }
     }
 
     Ok(copied)
@@ -370,6 +387,23 @@ mod tests {
             assert_eq!(copied, DEFAULT_BUF_SIZE);
             assert_eq!(writer.written.len(), DEFAULT_BUF_SIZE);
         }
+    }
+
+    #[tokio::test]
+    async fn test_copy_with_cancel_grows_its_buffer_without_losing_data() {
+        // Fills the buffer at every size it takes, with an uneven end.
+        let data: Vec<u8> = (0..MAX_BUF_SIZE * 4 + 123).map(|i| (i % 251) as u8).collect();
+        let mut reader = MockReader::new(data.clone());
+        let mut writer = MockWriter::new();
+
+        let copied = copy_with_cancel(&mut reader, &mut writer, CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(copied, data.len());
+        assert!(writer.written == data);
+        // With the initial size alone it would take 33 reads.
+        assert!(reader.read_count < 12, "{} reads", reader.read_count);
     }
 
     // --- Tests for `copy_bidirectional` ---

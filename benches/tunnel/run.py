@@ -33,6 +33,10 @@ CLIENT_IP, SERVER_IP = "10.99.0.1", "10.99.0.2"
 TARGET = f"{SERVER_IP}:9000"
 TUNNEL = f"{SERVER_IP}:7000"
 SOCKS = "127.0.0.1:1080"
+# The TUN endpoint refuses private destinations, so its target has a public
+# address. It only exists inside the namespaces.
+PUBLIC_IP = "11.0.0.1"
+TUN_CIDR = "10.98.0.1/24"
 MIB = 1 << 20
 
 # rtt, jitter and queue in ms, rate in Mbit/s, loss in percent per direction.
@@ -78,6 +82,12 @@ def bare_quic(window, send_window):
     args = ["--stream-receive-window", window, "--send-window", send_window]
     route = ["--quic", f"{SERVER_IP}:9443", "--ca", WORK / "ca.pem", *args]
     return None, None, route
+
+
+def ombrac_tun(binaries=BIN):
+    server, client, _ = ombrac(binaries)
+    client = [*client[:client.index("--socks")], *client[client.index("--socks") + 2:]]
+    return server, [*client, "--tun-ipv4", TUN_CIDR], []
 
 
 def ombrac(binaries=BIN):
@@ -172,6 +182,8 @@ SUBJECTS = {
     "quinn": lambda: bare_quic(8 * MIB, 20 * MIB),
     "ombrac": ombrac,
     "ombrac-base": lambda: ombrac(BASE),
+    "ombrac-tun": ombrac_tun,
+    "ombrac-tun-base": lambda: ombrac_tun(BASE),
     "hysteria2": hysteria,
     "tuic": lambda: tuic("cubic"),
     "tuic-bbr": lambda: tuic("bbr"),
@@ -333,6 +345,26 @@ def network(scenario, seed, processes, cpus):
         remove_namespaces()
 
 
+def route_through_tun():
+    """Sends traffic for the public address into the TUN device of the client."""
+    sh("ip", "-n", SERVER_NS, "addr", "add", f"{PUBLIC_IP}/32", "dev", "lo")
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            sh("ip", "-n", CLIENT_NS, "route", "add", PUBLIC_IP, "dev", tun_device())
+            return
+        except (RuntimeError, StopIteration):
+            if time.monotonic() > deadline:
+                raise RuntimeError("the TUN device did not appear") from None
+            time.sleep(0.05)
+
+
+def tun_device():
+    links = json.loads(sh("ip", "-n", CLIENT_NS, "-j", "addr"))
+    ip = TUN_CIDR.split("/")[0]
+    return next(l["ifname"] for l in links for a in l["addr_info"] if a.get("local") == ip)
+
+
 def kernel_drops():
     """Packets lost inside the hosts. They are not part of the scenario."""
     drops = {}
@@ -365,7 +397,7 @@ def run_once(scenario, subject, case, repeat, opts):
     record = dict(scenario=scenario, subject=subject, case=case, repeat=repeat)
 
     with network(scenario, repeat, processes, opts.cpus_tools) as finish:
-        target = [tool, "target", "--listen", TARGET]
+        target = [tool, "target", "--listen", "0.0.0.0:9000"]
         if subject == "quinn":
             target += ["--cert", WORK / "cert.pem", "--key", WORK / "key.pem"]
             target += [a for a in route if a != "--ca" and a != WORK / "ca.pem"]
@@ -378,8 +410,12 @@ def run_once(scenario, subject, case, repeat, opts):
             time.sleep(0.5)
             command = in_ns(CLIENT_NS, opts.cpus_client, client)
             tunnel["client"] = processes.start("client", command)
+        address = TARGET
+        if subject.startswith("ombrac-tun"):
+            route_through_tun()
+            address = f"{PUBLIC_IP}:9000"
 
-        route = ["--target", TARGET, *route]
+        route = ["--target", address, *route]
         sh(*in_ns(CLIENT_NS, opts.cpus_tools, [tool, "wait", *route]))
         before = {side: usage(p)[0] for side, p in tunnel.items()}
         name, *args = CASES[case](opts)
@@ -415,7 +451,7 @@ def command_run(opts):
         if not shutil.which(tool):
             sys.exit(f"{tool} is not installed")
     needed = [BIN / name for name in ("tunnel-bench", "ombrac-client", "ombrac-server")]
-    if "ombrac-base" in opts.subjects:
+    if {"ombrac-base", "ombrac-tun-base"} & set(opts.subjects):
         needed += [BASE / name for name in ("ombrac-client", "ombrac-server")]
     for path in needed:
         if not path.exists():
@@ -557,8 +593,8 @@ def main():
     run = commands.add_parser("run", help="run benchmarks and append the results to a file")
     run.add_argument("--scenarios", type=names(SCENARIOS), default=list(SCENARIOS))
     run.add_argument("--subjects", type=names(SUBJECTS),
-                     default=[s for s in SUBJECTS if s != "ombrac-base"],
-                     help="ombrac-base runs older binaries from target/base")
+                     default=[s for s in SUBJECTS if not s.endswith("-base")],
+                     help="the -base subjects run older binaries from target/base")
     run.add_argument("--cases", type=names(CASES), default=list(CASES))
     run.add_argument("--repeats", type=int, default=5)
     run.add_argument("--first-repeat", type=int, default=1, help="number of the first repeat")

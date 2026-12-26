@@ -10,18 +10,20 @@ use twox_hash::XxHash64;
 use ringbuf::HeapRb;
 use ringbuf::traits::{Consumer, Observer, Producer};
 use smoltcp::iface::{Interface, PollResult, SocketSet};
-use smoltcp::socket::tcp::{CongestionControl, Socket, SocketBuffer};
+use smoltcp::socket::tcp::{CongestionControl, Socket, SocketBuffer, State};
 use smoltcp::wire::{IpCidr, IpProtocol, TcpPacket};
 use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::buffer::BufferPool;
 use crate::device::NetstackDevice;
 use crate::stack::{IpPacket, NetStackConfig, Packet};
 use crate::{debug, error};
 
 pub use stream::TcpStream;
 pub(crate) use stream::{RbConsumer, RbProducer, SharedState};
+
+/// Pause before sending again to a TUN device that takes no more packets.
+const BLOCKED_RETRY: Duration = Duration::from_millis(1);
 
 struct TcpConnectionWorker {
     config: Arc<NetStackConfig>,
@@ -58,7 +60,6 @@ impl TcpConnection {
         config: NetStackConfig,
         inbound: mpsc::Receiver<Packet>,
         outbound: mpsc::Sender<Packet>,
-        buffer_pool: Arc<BufferPool>,
     ) -> Self {
         let num_workers = config.number_workers;
         let config = Arc::new(config);
@@ -76,7 +77,7 @@ impl TcpConnection {
                 mpsc::channel(config.channel_size);
             worker_senders.push(worker_inbound_sender);
 
-            let mut device = NetstackDevice::new(outbound.clone(), buffer_pool.clone(), &config);
+            let mut device = NetstackDevice::new(outbound.clone(), &config);
             let device_injector = device.create_injector();
             let iface = Self::create_interface(&config, &mut device);
             let notifier = Arc::new(Notify::new());
@@ -221,14 +222,6 @@ impl TcpConnectionWorker {
                 // Handle IO for all active sockets
                 let mut total_bytes_processed = 0;
                 for (socket_handle, socket_control) in self.socket_maps.iter_mut() {
-                    // Skip sockets that have been marked as dropped (they will be cleaned up in next prune)
-                    if socket_control
-                        .shared_state
-                        .socket_dropped
-                        .load(Ordering::Acquire)
-                    {
-                        continue;
-                    }
                     let socket = self.sockets.get_mut::<Socket>(*socket_handle);
                     let (read, written) = Self::handle_socket_io(socket, socket_control);
                     if read > 0 || written > 0 {
@@ -260,7 +253,8 @@ impl TcpConnectionWorker {
             // without any work being done. We are now idle and can safely wait for the next event.
 
             let now = smoltcp::time::Instant::now();
-            let smoltcp_delay = self.iface.poll_delay(now, &self.sockets).map(|d| d.into());
+            let smoltcp_delay: Option<Duration> =
+                self.iface.poll_delay(now, &self.sockets).map(|d| d.into());
 
             tokio::select! {
                 biased;
@@ -291,13 +285,15 @@ impl TcpConnectionWorker {
                 // Wait for smoltcp's timer to expire (e.g., for retransmissions).
                 _ = async {
                     match smoltcp_delay {
-                        // If there's a specific delay, we sleep for that duration.
-                        Some(delay) if delay > Duration::ZERO => tokio::time::sleep(delay).await,
-                        // In all other cases (no timer, or timer is for "now"),
-                        // we wait on a future that never completes. This effectively
-                        // disables this select arm and forces the select to wait for
-                        // one of the other arms (shutdown, inbound, notifier).
-                        _ => std::future::pending().await,
+                        // Work that is due now but made no progress means that the
+                        // outbound channel is full. Nothing announces when it has
+                        // room again, so look again after a moment.
+                        Some(delay) => tokio::time::sleep(delay.max(BLOCKED_RETRY)).await,
+                        // Without a timer, we wait on a future that never completes.
+                        // This effectively disables this select arm and forces the
+                        // select to wait for one of the other arms (shutdown,
+                        // inbound, notifier).
+                        None => std::future::pending().await,
                     }
                 } => {
                     // Timer expired. No action needed here.
@@ -394,7 +390,20 @@ impl TcpConnectionWorker {
         let mut bytes_written = 0;
         let mut notify_read = false;
 
-        if socket.can_recv() {
+        // Nobody reads any more, but data may still be on its way out. Discard
+        // what arrives, so that it cannot fill the receive window and get stuck.
+        let dropped = socket_control
+            .shared_state
+            .socket_dropped
+            .load(Ordering::Acquire);
+        if dropped && socket.can_recv() {
+            let _ = socket.recv(|buffer| {
+                bytes_read += buffer.len();
+                (buffer.len(), ())
+            });
+        }
+
+        if !dropped && socket.can_recv() {
             match socket.recv(|buffer| {
                 let n = socket_control.recv_buffer_prod.push_slice(buffer);
                 if n > 0 {
@@ -418,7 +427,13 @@ impl TcpConnectionWorker {
             }
         }
 
-        if !socket.is_open()
+        // The peer closed its side and all it sent has been handed over.
+        let finished = !socket.may_recv()
+            && !matches!(
+                socket.state(),
+                State::Listen | State::SynSent | State::SynReceived
+            );
+        if finished
             && !socket_control
                 .shared_state
                 .read_closed
@@ -465,26 +480,28 @@ impl TcpConnectionWorker {
         socket_maps.retain(|handle, socket_control| {
             let socket = sockets.get_mut::<Socket>(*handle);
 
-            if socket_control
+            let dropped = socket_control
                 .shared_state
                 .socket_dropped
-                .load(Ordering::Acquire)
-            {
-                socket.abort();
-                sockets.remove(*handle);
-                return false;
-            }
+                .load(Ordering::Acquire);
+            let write_closed = dropped
+                || socket_control
+                    .shared_state
+                    .write_closed
+                    .load(Ordering::Acquire);
 
-            if socket_control
-                .shared_state
-                .write_closed
-                .load(Ordering::Acquire)
-                && socket_control.send_buffer_cons.is_empty()
-            {
+            // What the stream wrote before it was closed or dropped still goes
+            // out, followed by a FIN.
+            if write_closed && socket_control.send_buffer_cons.is_empty() {
                 socket.close();
             }
 
-            if !socket.is_active() {
+            // Data that the stream has yet to take outlives the connection.
+            let unread = !dropped && socket.can_recv();
+            // The peer has acknowledged everything and the stream is gone. If
+            // the peer sends more, the interface answers with a reset.
+            let delivered = dropped && socket.state() == State::FinWait2;
+            if (!socket.is_active() && !unread) || delivered {
                 sockets.remove(*handle);
                 return false;
             }
@@ -573,13 +590,17 @@ mod stream {
             let len_before = self.recv_buffer_cons.occupied_len();
 
             if len_before == 0 {
-                if self.shared_state.read_closed.load(Ordering::Acquire) {
-                    return Poll::Ready(Ok(()));
-                }
                 self.shared_state.recv_waker.register(cx.waker());
 
+                // The flag has to be read before the buffer is checked again:
+                // data that arrived just before the end must not be missed.
+                let closed = self.shared_state.read_closed.load(Ordering::Acquire);
                 if self.recv_buffer_cons.is_empty() {
-                    return Poll::Pending;
+                    return if closed {
+                        Poll::Ready(Ok(()))
+                    } else {
+                        Poll::Pending
+                    };
                 }
             }
 

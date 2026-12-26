@@ -1,10 +1,8 @@
-use std::sync::Arc;
-
+use bytes::BytesMut;
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::time::Instant;
 use tokio::sync::mpsc;
 
-use crate::buffer::BufferPool;
 use crate::stack::{NetStackConfig, Packet};
 
 pub struct NetstackDevice {
@@ -13,16 +11,10 @@ pub struct NetstackDevice {
 
     tx_sender: mpsc::Sender<Packet>,
     capabilities: DeviceCapabilities,
-
-    buffer_pool: Arc<BufferPool>,
 }
 
 impl NetstackDevice {
-    pub fn new(
-        tx_sender: mpsc::Sender<Packet>,
-        buffer_pool: Arc<BufferPool>,
-        config: &NetStackConfig,
-    ) -> Self {
+    pub fn new(tx_sender: mpsc::Sender<Packet>, config: &NetStackConfig) -> Self {
         let mut capabilities = DeviceCapabilities::default();
         capabilities.max_transmission_unit = config.mtu;
         capabilities.medium = Medium::Ip;
@@ -34,7 +26,6 @@ impl NetstackDevice {
             rx_queue,
             tx_sender,
             capabilities,
-            buffer_pool,
         }
     }
 
@@ -48,16 +39,10 @@ impl Device for NetstackDevice {
     type TxToken<'a> = TxTokenImpl<'a>;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        // Without room for a reply the packet has to stay in the queue.
+        let tx_sender = self.tx_sender.try_reserve().ok()?;
         match self.rx_queue.try_recv() {
-            Ok(packet) => {
-                let tx_permit = self.tx_sender.try_reserve().ok()?;
-                let rx_token = RxTokenImpl { packet };
-                let tx_token = TxTokenImpl {
-                    tx_sender: tx_permit,
-                    buffer_pool: self.buffer_pool.clone(),
-                };
-                Some((rx_token, tx_token))
-            }
+            Ok(packet) => Some((RxTokenImpl { packet }, TxTokenImpl { tx_sender })),
             Err(_) => None,
         }
     }
@@ -65,10 +50,7 @@ impl Device for NetstackDevice {
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
         self.tx_sender
             .try_reserve()
-            .map(|permit| TxTokenImpl {
-                tx_sender: permit,
-                buffer_pool: self.buffer_pool.clone(),
-            })
+            .map(|tx_sender| TxTokenImpl { tx_sender })
             .ok()
     }
 
@@ -91,7 +73,6 @@ impl RxToken for RxTokenImpl {
 }
 
 pub struct TxTokenImpl<'a> {
-    buffer_pool: Arc<BufferPool>,
     tx_sender: mpsc::Permit<'a, Packet>,
 }
 
@@ -100,19 +81,9 @@ impl<'a> TxToken for TxTokenImpl<'a> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buffer = self.buffer_pool.get(len);
-
-        let current_cap = buffer.capacity();
-        if current_cap < len {
-            buffer.reserve(len - current_cap);
-        }
-
-        buffer.resize(len, 0);
-
+        let mut buffer = BytesMut::zeroed(len);
         let result = f(&mut buffer);
-        let data_packet = bytes::Bytes::copy_from_slice(&buffer);
-        self.tx_sender.send(Packet::new(data_packet));
-
+        self.tx_sender.send(Packet::new(buffer.freeze()));
         result
     }
 }

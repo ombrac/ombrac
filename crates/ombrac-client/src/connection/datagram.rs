@@ -5,6 +5,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use dashmap::DashMap;
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio_util::sync::CancellationToken;
 
 use ombrac::protocol::{Address, UdpPacket};
@@ -21,8 +22,8 @@ const DATAGRAM_INITIAL_DELAY: Duration = Duration::from_secs(1);
 /// Maximum delay for datagram retry [default: 60 seconds]
 const DATAGRAM_MAX_DELAY: Duration = Duration::from_secs(60);
 
-/// Channel buffer size for UDP session dispatcher [default: 128]
-const UDP_SESSION_CHANNEL_BUFFER_SIZE: usize = 128;
+/// Packets queued for a UDP session before further ones are dropped [default: 1024]
+const UDP_SESSION_CHANNEL_BUFFER_SIZE: usize = 1024;
 
 type UdpSessionSender = mpsc::Sender<(Bytes, Address)>;
 
@@ -93,18 +94,25 @@ impl UdpDispatcher {
     }
 
     /// Forwards a received datagram to the appropriate session.
+    ///
+    /// Never waits: one session that does not keep up must not hold back the
+    /// others, so its packets are dropped as a full socket buffer would do.
     pub async fn dispatch(&self, session_id: u64, data: Bytes, address: Address) {
-        if let Some(tx) = self.dispatch_map.get(&session_id) {
-            // If sending fails, the receiver (`UdpSession`) has been dropped.
-            // It's safe to clean up the entry from the map.
-            if tx.send((data, address)).await.is_err() {
-                self.dispatch_map.remove(&session_id);
+        let result = match self.dispatch_map.get(&session_id) {
+            Some(tx) => tx.try_send((data, address)),
+            None => {
+                warn!(
+                    session_id,
+                    "received datagram for unknown or closed session"
+                );
+                return;
             }
-        } else {
-            warn!(
-                session_id,
-                "received datagram for unknown or closed session"
-            );
+        };
+
+        // The receiver (`UdpSession`) has been dropped. The reference into the
+        // map is gone by now, holding it while removing would deadlock.
+        if let Err(TrySendError::Closed(_)) = result {
+            self.dispatch_map.remove(&session_id);
         }
     }
 

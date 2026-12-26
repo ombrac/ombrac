@@ -359,8 +359,11 @@ impl std::fmt::Display for Address {
 }
 
 mod serde_bytes {
+    use std::fmt;
+
     use bytes::Bytes;
-    use serde::{Deserialize, Deserializer, Serializer};
+    use serde::de::{Error, SeqAccess, Visitor};
+    use serde::{Deserializer, Serializer};
 
     pub fn serialize<S>(bytes: &Bytes, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -373,8 +376,35 @@ mod serde_bytes {
     where
         D: Deserializer<'de>,
     {
-        let vec: Vec<u8> = Vec::deserialize(deserializer)?;
-        Ok(Bytes::from(vec))
+        deserializer.deserialize_byte_buf(BytesVisitor)
+    }
+
+    /// Takes the payload in one copy. Deserializing a `Vec<u8>` would go
+    /// through it byte by byte.
+    struct BytesVisitor;
+
+    impl<'de> Visitor<'de> for BytesVisitor {
+        type Value = Bytes;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a byte array")
+        }
+
+        fn visit_bytes<E: Error>(self, value: &[u8]) -> Result<Bytes, E> {
+            Ok(Bytes::copy_from_slice(value))
+        }
+
+        fn visit_byte_buf<E: Error>(self, value: Vec<u8>) -> Result<Bytes, E> {
+            Ok(Bytes::from(value))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Bytes, A::Error> {
+            let mut bytes = Vec::new();
+            while let Some(byte) = seq.next_element()? {
+                bytes.push(byte);
+            }
+            Ok(Bytes::from(bytes))
+        }
     }
 }
 

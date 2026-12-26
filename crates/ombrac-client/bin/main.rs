@@ -1,5 +1,11 @@
 use std::io;
 
+// The allocator of musl takes one lock for all threads, which costs about a
+// fifth of the throughput.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() {
     let config = match ombrac_client::config::load() {
         Ok(cfg) => cfg,

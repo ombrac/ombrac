@@ -19,6 +19,7 @@ tracing = [
 bytes = { workspace = true }
 futures = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "io-util", "macros", "time"] }
+tokio-util = { workspace = true }
 tracing = { workspace = true, optional = true }
 rand = { workspace = true, features = ["thread_rng"] }
 smoltcp = { workspace = true, features = [
