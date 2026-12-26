@@ -206,8 +206,12 @@ impl RecvStream {
         ReadChunks { stream: self, bufs }.await
     }
 
-    /// Foundation of [`Self::read_chunks`]
-    fn poll_read_chunks(
+    /// Attempts to read the next segments of data, see [`Self::read_chunks`]
+    ///
+    /// If no data is available for reading, this returns `Poll::Pending` and arranges for the
+    /// current task (via `cx.waker()`) to be notified when the stream becomes readable or is
+    /// closed.
+    pub fn poll_read_chunks(
         &mut self,
         cx: &mut Context,
         bufs: &mut [Bytes],

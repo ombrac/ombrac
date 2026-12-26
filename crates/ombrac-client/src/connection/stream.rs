@@ -1,74 +1,113 @@
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::sync::atomic::Ordering;
+use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-/// A wrapper around a stream that ensures buffered data is read first.
+use ombrac::codec::{MessageReader, ServerMessage};
+use ombrac::metrics::Metrics;
+use ombrac::protocol::{ConnectErrorKind, ServerConnectResponse};
+use ombrac_transport::Stream;
+
+/// A stream through the tunnel to a destination
 ///
-/// This wrapper is used to ensure that any data remaining in the Framed codec's
-/// read buffer is consumed before reading from the underlying stream. This prevents
-/// data loss when transitioning from framed message-based communication to raw
-/// stream communication.
-pub struct BufferedStream<S> {
+/// The server first says whether it reached the destination. If it did not,
+/// reading fails with the reason. Writing does not wait for that, so data that
+/// is written right away arrives together with the request.
+pub struct TunnelStream<S> {
     stream: S,
-    buffer: Bytes,
-    buffer_pos: usize,
+    /// Until the response of the server has arrived
+    response: Option<MessageReader>,
+    metrics: Metrics,
 }
 
-impl<S> BufferedStream<S> {
-    /// Creates a new `BufferedStream` with optional initial buffer data.
-    ///
-    /// If `buffer` is provided and non-empty, it will be read first before
-    /// any data is read from the underlying `stream`.
-    pub fn new(stream: S, buffer: Bytes) -> Self {
+impl<S: Stream> TunnelStream<S> {
+    /// Wraps a stream on which the server was just asked to connect.
+    pub(super) fn new(stream: S, metrics: Metrics) -> Self {
         Self {
             stream,
-            buffer,
-            buffer_pos: 0,
+            response: Some(MessageReader::default()),
+            metrics,
         }
     }
 
-    /// Creates a new `BufferedStream` without any initial buffer.
+    /// Waits until the server is connected to the destination.
     ///
-    /// This is equivalent to `BufferedStream::new(stream, Bytes::new())`.
-    pub fn without_buffer(stream: S) -> Self {
-        Self::new(stream, Bytes::new())
+    /// # Errors
+    ///
+    /// Returns the reason if the server could not reach it.
+    pub async fn connected(&mut self) -> io::Result<()> {
+        std::future::poll_fn(|cx| self.poll_connected(cx)).await
+    }
+
+    fn poll_connected(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let Some(reader) = &mut self.response else {
+            return Poll::Ready(Ok(()));
+        };
+        let result = match ready!(reader.poll_read(cx, &mut self.stream)) {
+            Ok(ServerMessage::ConnectResponse(ServerConnectResponse::Ok)) => Ok(()),
+            Ok(ServerMessage::ConnectResponse(ServerConnectResponse::Err { kind, message })) => {
+                Err(io::Error::new(error_kind(kind), message))
+            }
+            Err(e) => Err(e),
+        };
+        let counters = self.metrics.counters();
+        match result {
+            Ok(()) => {
+                self.response = None;
+                counters.streams_opened.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {
+                counters.streams_failed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Poll::Ready(result)
     }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for BufferedStream<S> {
+fn error_kind(kind: ConnectErrorKind) -> io::ErrorKind {
+    match kind {
+        ConnectErrorKind::ConnectionRefused => io::ErrorKind::ConnectionRefused,
+        ConnectErrorKind::NetworkUnreachable => io::ErrorKind::NetworkUnreachable,
+        ConnectErrorKind::HostUnreachable => io::ErrorKind::HostUnreachable,
+        ConnectErrorKind::TimedOut => io::ErrorKind::TimedOut,
+        ConnectErrorKind::Other => io::ErrorKind::Other,
+    }
+}
+
+impl<S: Stream> Stream for TunnelStream<S> {
+    fn poll_read_pieces(
+        &mut self,
+        cx: &mut Context<'_>,
+        pieces: &mut [Bytes],
+    ) -> Poll<io::Result<usize>> {
+        ready!(self.poll_connected(cx))?;
+        self.stream.poll_read_pieces(cx, pieces)
+    }
+
+    fn poll_write_piece(&mut self, cx: &mut Context<'_>, data: &mut Bytes) -> Poll<io::Result<()>> {
+        self.stream.poll_write_piece(cx, data)
+    }
+
+    fn abort(&mut self) {
+        self.stream.abort();
+    }
+}
+
+impl<S: Stream> AsyncRead for TunnelStream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        // First, try to read from the buffer if there's any remaining data
-        if self.buffer_pos < self.buffer.len() {
-            let remaining = &self.buffer[self.buffer_pos..];
-            let to_copy = remaining.len().min(buf.remaining());
-
-            if to_copy > 0 {
-                buf.put_slice(&remaining[..to_copy]);
-                self.buffer_pos += to_copy;
-            }
-
-            // If we've consumed all buffer data, we can drop it to free memory
-            if self.buffer_pos >= self.buffer.len() {
-                self.buffer = Bytes::new();
-                self.buffer_pos = 0;
-            }
-
-            return Poll::Ready(Ok(()));
-        }
-
-        // Buffer is exhausted, read from the underlying stream
+        ready!(self.poll_connected(cx))?;
         Pin::new(&mut self.stream).poll_read(cx, buf)
     }
 }
 
-impl<S: AsyncWrite + Unpin> AsyncWrite for BufferedStream<S> {
+impl<S: Stream> AsyncWrite for TunnelStream<S> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,

@@ -21,6 +21,13 @@ pub struct EndpointConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub socks: Option<SocketAddr>,
 
+    /// Report success to HTTP and SOCKS clients before the server has reached
+    /// the destination, if that is a domain. Saves a round trip, but a failure
+    /// shows as a connection that is reset [default: true]
+    #[cfg(any(feature = "endpoint-http", feature = "endpoint-socks"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fast_open: Option<bool>,
+
     #[cfg(feature = "endpoint-tun")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tun: Option<TunConfig>,
@@ -299,6 +306,8 @@ impl ConfigBuilder {
             http: _override_config.http.or(_base.http),
             #[cfg(feature = "endpoint-socks")]
             socks: _override_config.socks.or(_base.socks),
+            #[cfg(any(feature = "endpoint-http", feature = "endpoint-socks"))]
+            fast_open: _override_config.fast_open.or(_base.fast_open),
             #[cfg(feature = "endpoint-tun")]
             tun: Self::merge_tun(_base.tun, _override_config.tun),
         }

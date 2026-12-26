@@ -1,132 +1,267 @@
-use std::io;
+//! Passes data between a local connection and a stream of the tunnel
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio_util::sync::CancellationToken;
+use std::array;
+use std::future::{Future, poll_fn};
+use std::io::{self, IoSlice};
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
-/// Buffer each direction of a relay starts with. Most streams never need more.
-const DEFAULT_BUF_SIZE: usize = 8 * 1024;
+use bytes::{Buf, Bytes, BytesMut};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::{Instant, Sleep, sleep};
+use tokio_util::io::poll_read_buf;
 
-/// Size the buffer grows to while a stream keeps filling it. Every read and
-/// write is a system call or takes the lock of the QUIC connection, so bulk
-/// transfers are cheaper in large pieces.
+use crate::Stream;
+
+/// Size of the first reads from the local connection. Most never need more.
+const MIN_READ: usize = 8 * 1024;
+
+/// Size that reads grow to while the local connection keeps filling them. Every
+/// read is a system call, so bulk transfers are cheaper in large pieces.
 #[cfg(not(target_os = "ios"))]
-const MAX_BUF_SIZE: usize = 64 * 1024;
+const MAX_READ: usize = 64 * 1024;
 // A network extension on iOS has about 50 MB for everything.
 #[cfg(target_os = "ios")]
-const MAX_BUF_SIZE: usize = 16 * 1024;
+const MAX_READ: usize = 16 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CopyBidirectionalStats {
-    pub a_to_b_bytes: u64,
-    pub b_to_a_bytes: u64,
+/// Pieces to take from the tunnel at once. Most have the size of a packet, so
+/// this is about as much as one write to a socket takes.
+const PIECES: usize = 48;
+
+/// Time without any data after which a connection ends that one side has
+/// closed. The other side may have disappeared without telling us, and an
+/// operating system does not wait longer in the same situation.
+const HALF_CLOSED_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Bytes that a relay passed on
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RelayStats {
+    pub to_tunnel: u64,
+    pub from_tunnel: u64,
 }
 
-async fn copy_with_cancel<R, W>(
-    read: &mut R,
-    write: &mut W,
-    token: CancellationToken,
-) -> Result<usize, (io::Error, usize)>
+/// Passes data in both directions until both have ended
+///
+/// When one side ends its direction, the other side is told, and may go on
+/// sending. After an error the stream of the tunnel is aborted. The caller
+/// should do the same with the local connection, so that nobody mistakes the
+/// data for complete.
+pub async fn relay<L, T>(local: &mut L, tunnel: &mut T) -> (RelayStats, io::Result<()>)
 where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
+    L: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    T: Stream + ?Sized,
 {
-    use std::io::ErrorKind::{ConnectionAborted, ConnectionReset};
+    let mut upload = Upload::new();
+    let mut download = Download::new();
+    let mut timeout: Option<Pin<Box<Sleep>>> = None;
 
-    if token.is_cancelled() {
-        return Ok(0);
+    let result = poll_fn(|cx| {
+        let before = upload.bytes + download.bytes;
+        let uploaded = upload.poll(cx, local, tunnel)?.is_ready();
+        let downloaded = download.poll(cx, local, tunnel)?.is_ready();
+        if uploaded && downloaded {
+            return Poll::Ready(Ok(()));
+        }
+        if !uploaded && !downloaded {
+            return Poll::Pending;
+        }
+
+        let timeout = timeout.get_or_insert_with(|| Box::pin(sleep(HALF_CLOSED_TIMEOUT)));
+        if upload.bytes + download.bytes != before {
+            let deadline = Instant::now() + HALF_CLOSED_TIMEOUT;
+            timeout.as_mut().reset(deadline);
+        }
+        ready!(timeout.as_mut().poll(cx));
+        Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "one side closed the connection and the other one is idle",
+        )))
+    })
+    .await;
+
+    if result.is_err() {
+        tunnel.abort();
+    }
+    let stats = RelayStats {
+        to_tunnel: upload.bytes,
+        from_tunnel: download.bytes,
+    };
+    (stats, result)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Open,
+    /// The source has ended, the destination has to be told
+    Closing,
+    Closed,
+}
+
+/// From the local connection to the tunnel
+struct Upload {
+    state: State,
+    bytes: u64,
+    /// Read, but not sent yet
+    data: Bytes,
+    buf: BytesMut,
+    read_size: usize,
+}
+
+impl Upload {
+    fn new() -> Self {
+        Self {
+            state: State::Open,
+            bytes: 0,
+            data: Bytes::new(),
+            buf: BytesMut::new(),
+            read_size: MIN_READ,
+        }
     }
 
-    let cancelled = token.cancelled();
-    tokio::pin!(cancelled);
-
-    let mut copied = 0;
-    let mut buf = vec![0u8; DEFAULT_BUF_SIZE];
-
-    loop {
-        let bytes_read;
-
-        tokio::select! {
-            biased;
-            _ = &mut cancelled => {
-                break;
-            }
-            result = read.read(&mut buf) => {
-                let read_result = result.or_else(|e| match e.kind() {
-                    ConnectionReset | ConnectionAborted => Ok(0),
-                    _ => Err(e)
-                });
-
-                match read_result {
-                    Ok(n) => bytes_read = n,
-                    Err(e) => return Err((e, copied)),
+    fn poll<L, T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        local: &mut L,
+        tunnel: &mut T,
+    ) -> Poll<io::Result<()>>
+    where
+        L: AsyncRead + Unpin + ?Sized,
+        T: Stream + ?Sized,
+    {
+        loop {
+            match self.state {
+                State::Open if self.data.is_empty() => ready!(self.poll_fill(cx, local))?,
+                State::Open => {
+                    let waiting = self.data.len();
+                    match ready!(tunnel.poll_write_piece(cx, &mut self.data)) {
+                        Ok(()) => self.bytes += (waiting - self.data.len()) as u64,
+                        // The other side has got all it needs, but may still send.
+                        Err(e) if is_clean_stream_close(&e) => self.state = State::Closed,
+                        Err(e) => return Poll::Ready(Err(e)),
+                    }
                 }
-            },
-        }
-
-        if bytes_read == 0 {
-            break;
-        }
-
-        if let Err(e) = write.write_all(&buf[0..bytes_read]).await {
-            return Err((e, copied));
-        }
-
-        copied += bytes_read;
-
-        if bytes_read == buf.len() && buf.len() < MAX_BUF_SIZE {
-            buf = vec![0u8; buf.len() * 2];
+                State::Closing => {
+                    ready!(Pin::new(&mut *tunnel).poll_shutdown(cx))?;
+                    self.state = State::Closed;
+                }
+                State::Closed => {
+                    self.data = Bytes::new();
+                    self.buf = BytesMut::new();
+                    return Poll::Ready(Ok(()));
+                }
+            }
         }
     }
 
-    Ok(copied)
+    fn poll_fill<L>(&mut self, cx: &mut Context<'_>, local: &mut L) -> Poll<io::Result<()>>
+    where
+        L: AsyncRead + Unpin + ?Sized,
+    {
+        // `buf` is empty here, what it has is only the room for more.
+        if self.buf.capacity() < self.read_size / 4 {
+            self.buf = BytesMut::with_capacity(self.read_size);
+        }
+        let room = self.buf.capacity();
+        let read = ready!(poll_read_buf(Pin::new(local), cx, &mut self.buf))?;
+        if read == 0 {
+            self.state = State::Closing;
+        } else if read == room {
+            self.read_size = (self.read_size * 2).min(MAX_READ);
+        } else if read < self.read_size / 8 {
+            // The tunnel keeps the whole buffer until the data is acknowledged.
+            self.read_size = (self.read_size / 2).max(MIN_READ);
+        }
+        self.data = self.buf.split().freeze();
+        Poll::Ready(Ok(()))
+    }
 }
 
-pub async fn copy_bidirectional<A, B>(
-    a: &mut A,
-    b: &mut B,
-) -> Result<CopyBidirectionalStats, (io::Error, CopyBidirectionalStats)>
-where
-    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
-    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
-{
-    let (mut a_reader, mut a_writer) = tokio::io::split(a);
-    let (mut b_reader, mut b_writer) = tokio::io::split(b);
+/// From the tunnel to the local connection
+struct Download {
+    state: State,
+    bytes: u64,
+    /// `pieces[next..end]` were received, but not written yet
+    pieces: [Bytes; PIECES],
+    next: usize,
+    end: usize,
+}
 
-    let token = CancellationToken::new();
-
-    let (a_to_b_result, b_to_a_result) = tokio::join! {
-        async {
-            let result = copy_with_cancel(&mut a_reader, &mut b_writer, token.clone()).await;
-            token.cancel();
-            result
-        },
-        async {
-            let result = copy_with_cancel(&mut b_reader, &mut a_writer, token.clone()).await;
-            token.cancel();
-            result
+impl Download {
+    fn new() -> Self {
+        Self {
+            state: State::Open,
+            bytes: 0,
+            pieces: array::from_fn(|_| Bytes::new()),
+            next: 0,
+            end: 0,
         }
-    };
-
-    let stats = CopyBidirectionalStats {
-        a_to_b_bytes: (match a_to_b_result {
-            Ok(n) => n,
-            Err((_, n)) => n,
-        }) as u64,
-        b_to_a_bytes: (match b_to_a_result {
-            Ok(n) => n,
-            Err((_, n)) => n,
-        }) as u64,
-    };
-
-    if let Err((e, _)) = a_to_b_result {
-        return Err((e, stats));
     }
 
-    if let Err((e, _)) = b_to_a_result {
-        return Err((e, stats));
+    fn poll<L, T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        local: &mut L,
+        tunnel: &mut T,
+    ) -> Poll<io::Result<()>>
+    where
+        L: AsyncWrite + Unpin + ?Sized,
+        T: Stream + ?Sized,
+    {
+        loop {
+            match self.state {
+                State::Open if self.next == self.end => {
+                    (self.next, self.end) = (0, 0);
+                    self.end = ready!(tunnel.poll_read_pieces(cx, &mut self.pieces))?;
+                    if self.end == 0 {
+                        self.state = State::Closing;
+                    }
+                }
+                State::Open => {
+                    let written = ready!(self.poll_write(cx, local))?;
+                    if written == 0 {
+                        return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+                    }
+                    self.advance(written);
+                }
+                State::Closing => {
+                    ready!(Pin::new(&mut *local).poll_shutdown(cx))?;
+                    self.state = State::Closed;
+                }
+                State::Closed => return Poll::Ready(Ok(())),
+            }
+        }
     }
 
-    Ok(stats)
+    fn poll_write<L>(&self, cx: &mut Context<'_>, local: &mut L) -> Poll<io::Result<usize>>
+    where
+        L: AsyncWrite + Unpin + ?Sized,
+    {
+        let pieces = &self.pieces[self.next..self.end];
+        if pieces.len() == 1 || !local.is_write_vectored() {
+            return Pin::new(local).poll_write(cx, &pieces[0]);
+        }
+        let mut slices = [IoSlice::new(&[]); PIECES];
+        for (slice, piece) in slices.iter_mut().zip(pieces) {
+            *slice = IoSlice::new(piece);
+        }
+        Pin::new(local).poll_write_vectored(cx, &slices[..pieces.len()])
+    }
+
+    /// Removes what was written
+    fn advance(&mut self, mut written: usize) {
+        self.bytes += written as u64;
+        while written > 0 {
+            let piece = &mut self.pieces[self.next];
+            if written < piece.len() {
+                piece.advance(written);
+                return;
+            }
+            written -= piece.len();
+            *piece = Bytes::new();
+            self.next += 1;
+        }
+    }
 }
 
 /// Returns `true` when the error is a clean peer-initiated stream close —
@@ -135,7 +270,7 @@ where
 /// logged at a lower severity than genuine transport errors.
 ///
 /// The check works by downcasting the inner error source to [`ombrac_quic::WriteError`]
-/// rather than string-matching, so it is robust across quinn message format changes.
+/// rather than string-matching, so it is robust across changes of the message.
 pub fn is_clean_stream_close(error: &io::Error) -> bool {
     #[cfg(feature = "quic")]
     if let Some(inner) = error.get_ref() {
@@ -143,432 +278,189 @@ pub fn is_clean_stream_close(error: &io::Error) -> bool {
             return matches!(write_err, ombrac_quic::WriteError::Stopped(code) if *code == ombrac_quic::VarInt::from(0u32));
         }
     }
+    #[cfg(not(feature = "quic"))]
+    let _ = error;
     false
 }
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf, duplex};
+
     use super::*;
 
-    use std::io;
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
-    use std::time::Duration;
-    use tokio::io::{ReadBuf, duplex};
-    use tokio_util::sync::CancellationToken;
-
-    struct MockReader {
-        data: Vec<u8>,
-        position: usize,
-        error_on_nth_read: Option<(usize, io::Error)>,
-        read_count: usize,
+    /// Stream that hands out small pieces and takes few bytes at once
+    struct Tunnel {
+        inner: DuplexStream,
+        aborted: bool,
     }
 
-    impl MockReader {
-        fn new(data: Vec<u8>) -> Self {
-            Self {
-                data,
-                position: 0,
-                error_on_nth_read: None,
-                read_count: 0,
-            }
-        }
-    }
-
-    impl AsyncRead for MockReader {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            buf: &mut ReadBuf<'_>,
-        ) -> Poll<io::Result<()>> {
-            self.read_count += 1;
-
-            if let Some((n, e)) = &self.error_on_nth_read {
-                if self.read_count == *n {
-                    // Create a new error instance to avoid borrowing issues
-                    return Poll::Ready(Err(io::Error::new(e.kind(), e.to_string())));
-                }
-            }
-
-            let remaining = &self.data[self.position..];
-            let amt = std::cmp::min(remaining.len(), buf.remaining());
-            buf.put_slice(&remaining[..amt]);
-            self.position += amt;
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    struct MockWriter {
-        written: Vec<u8>,
-        error_on_nth_write: Option<(usize, io::Error)>,
-        write_count: usize,
-    }
-
-    impl MockWriter {
-        fn new() -> Self {
-            Self {
-                written: Vec::new(),
-                error_on_nth_write: None,
-                write_count: 0,
-            }
-        }
-    }
-
-    impl AsyncWrite for MockWriter {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            buf: &[u8],
+    impl Stream for Tunnel {
+        fn poll_read_pieces(
+            &mut self,
+            cx: &mut Context<'_>,
+            pieces: &mut [Bytes],
         ) -> Poll<io::Result<usize>> {
-            self.write_count += 1;
-
-            if let Some((n, e)) = &self.error_on_nth_write {
-                if self.write_count == *n {
-                    return Poll::Ready(Err(io::Error::new(e.kind(), e.to_string())));
-                }
+            let mut buf = BytesMut::with_capacity(1000);
+            ready!(poll_read_buf(Pin::new(&mut self.inner), cx, &mut buf))?;
+            let mut data = buf.freeze();
+            let mut count = 0;
+            while !data.is_empty() && count < pieces.len() {
+                pieces[count] = data.split_to(data.len().min(77));
+                count += 1;
             }
-
-            self.written.extend_from_slice(buf);
-            Poll::Ready(Ok(buf.len()))
+            assert!(data.is_empty());
+            Poll::Ready(Ok(count))
         }
 
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
+        fn abort(&mut self) {
+            self.aborted = true;
         }
     }
 
-    // Reusable MockStream for bidirectional tests
-    struct MockStream<R, W> {
-        reader: R,
-        writer: W,
-    }
-    impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> AsyncRead for MockStream<R, W> {
+    impl AsyncRead for Tunnel {
         fn poll_read(
             mut self: Pin<&mut Self>,
             cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.reader).poll_read(cx, buf)
+            Pin::new(&mut self.inner).poll_read(cx, buf)
         }
     }
-    impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> AsyncWrite for MockStream<R, W> {
+
+    impl AsyncWrite for Tunnel {
         fn poll_write(
             mut self: Pin<&mut Self>,
             cx: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
-            Pin::new(&mut self.writer).poll_write(cx, buf)
+            Pin::new(&mut self.inner).poll_write(cx, buf)
         }
+
         fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.writer).poll_flush(cx)
+            Pin::new(&mut self.inner).poll_flush(cx)
         }
+
         fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Pin::new(&mut self.writer).poll_shutdown(cx)
+            Pin::new(&mut self.inner).poll_shutdown(cx)
         }
     }
 
-    // --- Tests for `copy_with_cancel` ---
+    type Relay = tokio::task::JoinHandle<(RelayStats, io::Result<()>, bool)>;
 
-    #[tokio::test]
-    async fn test_copy_with_cancel_normal() {
-        let data = b"Hello, World!".to_vec();
-        let mut reader = MockReader::new(data.clone());
-        let mut writer = MockWriter::new();
-        let token = CancellationToken::new();
+    /// Starts a relay, and returns the far ends of both sides
+    fn start() -> (DuplexStream, DuplexStream, Relay) {
+        let (app, mut local) = duplex(5000);
+        let (inner, server) = duplex(5000);
+        let relay = tokio::spawn(async move {
+            let mut tunnel = Tunnel {
+                inner,
+                aborted: false,
+            };
+            let (stats, result) = relay(&mut local, &mut tunnel).await;
+            (stats, result, tunnel.aborted)
+        });
+        (app, server, relay)
+    }
 
-        let result = copy_with_cancel(&mut reader, &mut writer, token)
-            .await
-            .unwrap();
+    fn sample(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
 
-        assert_eq!(result, data.len());
-        assert_eq!(writer.written, data);
+    async fn send(mut stream: impl AsyncWrite + Unpin, data: Vec<u8>) {
+        stream.write_all(&data).await.unwrap();
+        stream.shutdown().await.unwrap();
+    }
+
+    async fn receive(mut stream: impl AsyncRead + Unpin) -> Vec<u8> {
+        let mut data = Vec::new();
+        stream.read_to_end(&mut data).await.unwrap();
+        data
     }
 
     #[tokio::test]
-    async fn test_copy_with_cancel_empty() {
-        let mut reader = MockReader::new(vec![]);
-        let mut writer = MockWriter::new();
-        let token = CancellationToken::new();
+    async fn passes_everything_in_both_directions() {
+        let (app, server, relay) = start();
+        let (app_read, app_write) = tokio::io::split(app);
+        let (server_read, server_write) = tokio::io::split(server);
+        let (up, down) = (sample(1_000_003), sample(500_001));
 
-        let result = copy_with_cancel(&mut reader, &mut writer, token)
-            .await
-            .unwrap();
+        let (_, _, at_server, at_app) = tokio::join!(
+            send(app_write, up.clone()),
+            send(server_write, down.clone()),
+            receive(server_read),
+            receive(app_read),
+        );
+        assert!(at_server == up);
+        assert!(at_app == down);
 
-        assert_eq!(result, 0);
-        assert!(writer.written.is_empty());
+        let (stats, result, aborted) = relay.await.unwrap();
+        assert!(result.is_ok() && !aborted);
+        assert_eq!(stats.to_tunnel, up.len() as u64);
+        assert_eq!(stats.from_tunnel, down.len() as u64);
     }
 
     #[tokio::test]
-    async fn test_copy_with_cancel_aborted_immediately() {
-        let data = b"Hello, World!".to_vec();
-        let mut reader = MockReader::new(data);
-        let mut writer = MockWriter::new();
-        let token = CancellationToken::new();
+    async fn one_side_may_answer_after_the_other_has_closed() {
+        let (mut app, mut server, relay) = start();
 
-        token.cancel();
+        app.write_all(b"question").await.unwrap();
+        app.shutdown().await.unwrap();
+        assert_eq!(receive(&mut server).await, b"question");
 
-        let result = copy_with_cancel(&mut reader, &mut writer, token)
-            .await
-            .unwrap();
-
-        assert_eq!(result, 0);
-        assert!(writer.written.is_empty());
+        server.write_all(b"answer").await.unwrap();
+        server.shutdown().await.unwrap();
+        assert_eq!(receive(&mut app).await, b"answer");
+        assert!(relay.await.unwrap().1.is_ok());
     }
 
-    // #[tokio::test]
-    // async fn test_copy_with_cancel_after_partial_copy() {
-    //     let data = vec![0u8; DEFAULT_BUF_SIZE * 2];
-    //     let reader = MockReader::new(data.clone());
-    //     let mut writer = MockWriter::new();
-    //     let token = CancellationToken::new();
+    #[tokio::test(start_paused = true)]
+    async fn a_half_closed_connection_ends_when_idle() {
+        let (mut app, mut server, relay) = start();
+        app.shutdown().await.unwrap();
 
-    //     let mut pending_reader = PendingReader {
-    //         inner: reader,
-    //         slept: false,
-    //     };
-
-    //     let task_token = token.clone();
-    //     let result_task = tokio::spawn(async move {
-    //         let result = copy_with_cancel(&mut pending_reader, &mut writer, task_token).await;
-    //         (result, writer)
-    //     });
-
-    //     // Yield to allow the copy task to run and enter pending state
-    //     tokio::task::yield_now().await;
-
-    //     token.cancel();
-
-    //     let (result, writer) = result_task.await.unwrap();
-    //     let result = result.unwrap();
-
-    //     assert_eq!(result, DEFAULT_BUF_SIZE);
-    //     assert_eq!(writer.written.len(), DEFAULT_BUF_SIZE);
-    //     assert_eq!(&writer.written, &data[..DEFAULT_BUF_SIZE]);
-    // }
-
-    #[tokio::test]
-    async fn test_copy_with_cancel_read_error_with_stats() {
-        let data = vec![0u8; DEFAULT_BUF_SIZE * 2];
-        let mut reader = MockReader::new(data);
-        reader.error_on_nth_read = Some((2, io::Error::new(io::ErrorKind::Other, "read error")));
-        let mut writer = MockWriter::new();
-        let token = CancellationToken::new();
-
-        let result = copy_with_cancel(&mut reader, &mut writer, token).await;
-
-        assert!(result.is_err());
-        if let Err((err, copied)) = result {
-            assert_eq!(err.kind(), io::ErrorKind::Other);
-            // Should have successfully copied one chunk before the error on the second read
-            assert_eq!(copied, DEFAULT_BUF_SIZE);
-            assert_eq!(writer.written.len(), DEFAULT_BUF_SIZE);
+        // Data keeps it open
+        for _ in 0..3 {
+            tokio::time::sleep(HALF_CLOSED_TIMEOUT / 2).await;
+            server.write_all(b"data").await.unwrap();
+            app.read_exact(&mut [0; 4]).await.unwrap();
         }
+        let start = Instant::now();
+        let (stats, result, aborted) = relay.await.unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(aborted);
+        assert_eq!(stats.from_tunnel, 12);
+        assert!(start.elapsed() >= HALF_CLOSED_TIMEOUT);
     }
 
     #[tokio::test]
-    async fn test_copy_with_cancel_write_error_with_stats() {
-        let data = vec![0u8; DEFAULT_BUF_SIZE * 2];
-        let mut reader = MockReader::new(data);
-        let mut writer = MockWriter::new();
-        writer.error_on_nth_write =
-            Some((2, io::Error::new(io::ErrorKind::BrokenPipe, "write error")));
-        let token = CancellationToken::new();
+    async fn an_error_aborts_the_tunnel() {
+        let (app, mut server, relay) = start();
+        drop(app);
+        // Writing to a closed duplex stream fails
+        server.write_all(b"data").await.unwrap();
 
-        let result = copy_with_cancel(&mut reader, &mut writer, token).await;
-
-        assert!(result.is_err());
-        if let Err((err, copied)) = result {
-            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
-            // Should have successfully copied one chunk before the error on the second write
-            assert_eq!(copied, DEFAULT_BUF_SIZE);
-            assert_eq!(writer.written.len(), DEFAULT_BUF_SIZE);
-        }
+        let (stats, result, aborted) = relay.await.unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert!(aborted);
+        assert_eq!(stats, RelayStats::default());
     }
 
     #[tokio::test]
-    async fn test_copy_with_cancel_grows_its_buffer_without_losing_data() {
-        // Fills the buffer at every size it takes, with an uneven end.
-        let data: Vec<u8> = (0..MAX_BUF_SIZE * 4 + 123)
-            .map(|i| (i % 251) as u8)
-            .collect();
-        let mut reader = MockReader::new(data.clone());
-        let mut writer = MockWriter::new();
-
-        let copied = copy_with_cancel(&mut reader, &mut writer, CancellationToken::new())
-            .await
-            .unwrap();
-
-        assert_eq!(copied, data.len());
-        assert!(writer.written == data);
-        // With the initial size alone it would take 33 reads.
-        assert!(reader.read_count < 12, "{} reads", reader.read_count);
-    }
-
-    // --- Tests for `copy_bidirectional` ---
-
-    #[tokio::test]
-    async fn test_copy_bidirectional_normal() {
-        let (mut a, mut a_peer) = duplex(64);
-        let (mut b, mut b_peer) = duplex(64);
-
-        let copy_handle = tokio::spawn(async move { copy_bidirectional(&mut a, &mut b).await });
-
-        a_peer.write_all(b"Hello").await.unwrap();
-        b_peer.write_all(b"World").await.unwrap();
-
-        // Give some time for the data to be copied
-        tokio::time::sleep(Duration::from_millis(10)).await;
-
-        drop(a_peer);
-        drop(b_peer);
-
-        let result = copy_handle.await.unwrap().unwrap();
-
-        assert_eq!(
-            result,
-            CopyBidirectionalStats {
-                a_to_b_bytes: 5,
-                b_to_a_bytes: 5
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn test_copy_bidirectional_one_side_closes_cancels_other() {
-        let (mut a, mut a_peer) = duplex(64);
-        let (mut b, b_peer) = duplex(64);
-
-        let copy_handle = tokio::spawn(async move { copy_bidirectional(&mut a, &mut b).await });
-
-        a_peer.write_all(b"data from a").await.unwrap();
-        // Give time for the copy to happen before closing
-        tokio::time::sleep(Duration::from_millis(10)).await;
-
-        // Closing a_peer will cause a->b copy to finish, which should cancel b->a copy
-        drop(a_peer);
-        // Closing b_peer ensures the b->a reader doesn't hang forever if cancellation fails
-        drop(b_peer);
-
-        let result = copy_handle.await.unwrap().unwrap();
-
-        assert_eq!(
-            result,
-            CopyBidirectionalStats {
-                a_to_b_bytes: 11,
-                b_to_a_bytes: 0
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn test_copy_bidirectional_one_side_empty() {
-        let (mut a, mut a_peer) = duplex(64);
-        let (mut b, b_peer) = duplex(64);
-
-        let copy_handle = tokio::spawn(async move { copy_bidirectional(&mut a, &mut b).await });
-
-        a_peer.write_all(b"Hello").await.unwrap();
-        tokio::time::sleep(Duration::from_millis(10)).await;
-
-        drop(a_peer);
-        drop(b_peer);
-
-        let result = copy_handle.await.unwrap().unwrap();
-
-        assert_eq!(
-            result,
-            CopyBidirectionalStats {
-                a_to_b_bytes: 5,
-                b_to_a_bytes: 0
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn test_copy_bidirectional_zero_bytes() {
-        let (mut a, a_peer) = duplex(64);
-        let (mut b, b_peer) = duplex(64);
-
-        drop(a_peer);
-        drop(b_peer);
-
-        let result = copy_bidirectional(&mut a, &mut b).await.unwrap();
-
-        assert_eq!(
-            result,
-            CopyBidirectionalStats {
-                a_to_b_bytes: 0,
-                b_to_a_bytes: 0
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn test_copy_bidirectional_write_error_cancels_other() {
-        let (mut a, mut a_peer) = duplex(DEFAULT_BUF_SIZE * 2);
-
-        let mut b_writer = MockWriter::new();
-        b_writer.error_on_nth_write =
-            Some((2, io::Error::new(io::ErrorKind::BrokenPipe, "write error")));
-        let mut b = MockStream {
-            // Provide some data for the other direction to test cancellation
-            reader: MockReader::new(vec![0; DEFAULT_BUF_SIZE * 3]),
-            writer: b_writer,
+    async fn reads_grow_with_the_amount_of_data() {
+        let data = sample(MAX_READ * 8);
+        let mut local = data.as_slice();
+        let (inner, mut server) = duplex(data.len());
+        let mut tunnel = Tunnel {
+            inner,
+            aborted: false,
         };
-
-        let copy_handle = tokio::spawn(async move { copy_bidirectional(&mut a, &mut b).await });
-
-        // Write enough data to trigger the error on the second write
-        let _ = a_peer.write_all(&vec![0; DEFAULT_BUF_SIZE + 10]).await;
-        // Give a moment for the error to propagate and cancel the other direction
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        // Close the peer to avoid panics on write
-        drop(a_peer);
-
-        let result = copy_handle.await.unwrap();
-
-        assert!(result.is_err());
-        if let Err((err, stats)) = result {
-            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
-            // One chunk was successfully written from a to b
-            assert_eq!(stats.a_to_b_bytes, DEFAULT_BUF_SIZE as u64);
-            // The b to a copy should have been cancelled before it could copy everything.
-            // It might have copied 0 or 1 chunk depending on scheduling.
-            assert!(stats.b_to_a_bytes <= DEFAULT_BUF_SIZE as u64);
-        }
-    }
-
-    #[tokio::test]
-    async fn test_copy_bidirectional_read_error_cancels_other() {
-        let (mut a, mut a_peer) = duplex(DEFAULT_BUF_SIZE * 2);
-
-        let mut b_reader = MockReader::new(vec![0; DEFAULT_BUF_SIZE * 2]);
-        b_reader.error_on_nth_read = Some((2, io::Error::new(io::ErrorKind::Other, "read error")));
-        let mut b = MockStream {
-            reader: b_reader,
-            writer: MockWriter::new(),
-        };
-
-        let copy_handle = tokio::spawn(async move { copy_bidirectional(&mut a, &mut b).await });
-
-        // Write some data in the a->b direction
-        let _ = a_peer.write_all(b"some data").await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        drop(a_peer);
-
-        let result = copy_handle.await.unwrap();
-
-        assert!(result.is_err());
-        if let Err((err, stats)) = result {
-            assert_eq!(err.kind(), io::ErrorKind::Other);
-            // a->b copy should have completed successfully
-            assert_eq!(stats.a_to_b_bytes, 9);
-            // b->a copy failed after copying one chunk
-            assert_eq!(stats.b_to_a_bytes, DEFAULT_BUF_SIZE as u64);
-        }
+        let mut upload = Upload::new();
+        poll_fn(|cx| upload.poll(cx, &mut local, &mut tunnel))
+            .await
+            .unwrap();
+        assert_eq!(upload.read_size, MAX_READ);
+        drop(tunnel);
+        assert!(receive(&mut server).await == data);
     }
 }

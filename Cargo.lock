@@ -2062,12 +2062,10 @@ dependencies = [
 name = "ombrac-transport"
 version = "0.8.0"
 dependencies = [
- "arc-swap",
  "async-channel",
  "auto_impl",
  "aws-lc-rs",
  "bytes",
- "futures",
  "ombrac-macros",
  "ombrac-quic",
  "rcgen",

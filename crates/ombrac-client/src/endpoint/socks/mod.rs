@@ -14,6 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use ombrac_macros::{error, info, warn};
+use ombrac_transport::io::relay;
 use ombrac_transport::quic::Connection as QuicConnection;
 use ombrac_transport::quic::client::Client as QuicClient;
 
@@ -30,11 +31,25 @@ use {
 /// SOCKS5 server bound to a [`Client`].
 pub struct Server {
     client: Arc<Client<QuicClient, QuicConnection>>,
+    fast_open: bool,
 }
 
 impl Server {
     pub fn new(client: Arc<Client<QuicClient, QuicConnection>>) -> Self {
-        Self { client }
+        Self {
+            client,
+            fast_open: false,
+        }
+    }
+
+    /// Whether to report success for a domain before the server has reached it.
+    ///
+    /// Saves a round trip. If the server fails, the connection is reset. This
+    /// does not apply to IP addresses, because an application that resolves
+    /// names itself tries the next address when the first one fails.
+    pub fn fast_open(mut self, enabled: bool) -> Self {
+        self.fast_open = enabled;
+        self
     }
 
     /// Accepts connections until `shutdown` resolves.
@@ -62,8 +77,9 @@ impl Server {
 
                     let _ = stream.set_nodelay(true);
                     let client = self.client.clone();
+                    let fast_open = self.fast_open;
                     tokio::spawn(async move {
-                        if let Err(_err) = handle_connection(client, stream, peer).await {
+                        if let Err(_err) = handle_connection(client, stream, peer, fast_open).await {
                             warn!("socks: connection {peer} error: {_err}");
                         }
                     });
@@ -79,12 +95,15 @@ async fn handle_connection(
     client: Arc<Client<QuicClient, QuicConnection>>,
     mut stream: TcpStream,
     peer: SocketAddr,
+    fast_open: bool,
 ) -> io::Result<()> {
     negotiate_method(&mut stream).await?;
 
     let request = Request::read(&mut stream).await?;
     match request {
-        Request::Connect(address) => handle_connect(&client, &mut stream, address, peer).await,
+        Request::Connect(address) => {
+            handle_connect(&client, &mut stream, address, peer, fast_open).await
+        }
         #[cfg(feature = "datagram")]
         Request::Associate(_) => handle_associate(&client, &mut stream).await,
         #[cfg(not(feature = "datagram"))]
@@ -153,11 +172,17 @@ async fn handle_connect(
     stream: &mut TcpStream,
     address: Address,
     peer: SocketAddr,
+    fast_open: bool,
 ) -> io::Result<()> {
     let dst = address.to_string();
 
-    // Connect first so the reply code reflects the real outcome (RFC 1928).
-    let mut upstream = match client.open_bidirectional(address.into()).await {
+    let result = if fast_open && matches!(address, Address::Domain(..)) {
+        client.open_early(address.into()).await
+    } else {
+        // Connect first so the reply code reflects the real outcome (RFC 1928).
+        client.open_bidirectional(address.into()).await
+    };
+    let mut upstream = match result {
         Ok(upstream) => upstream,
         Err(err) => {
             error!(dst_addr = %dst, error = %err, "tcp connect failed");
@@ -170,23 +195,27 @@ async fn handle_connect(
         .write_all(&encode_reply(Reply::Succeeded, &Address::UNSPECIFIED))
         .await?;
 
-    match ombrac_transport::io::copy_bidirectional(stream, &mut upstream).await {
-        Ok(stats) => {
+    let (stats, result) = relay(stream, &mut upstream).await;
+    match result {
+        Ok(()) => {
             info!(
                 src_addr = %peer,
                 dst_addr = %dst,
-                send = stats.a_to_b_bytes,
-                recv = stats.b_to_a_bytes,
+                send = stats.to_tunnel,
+                recv = stats.from_tunnel,
                 "tcp connect"
             );
             Ok(())
         }
-        Err((err, stats)) => {
+        Err(err) => {
+            // Reset the connection, or the application would take what it
+            // received for everything.
+            let _ = stream.set_zero_linger();
             error!(
                 src_addr = %peer,
                 dst_addr = %dst,
-                send = stats.a_to_b_bytes,
-                recv = stats.b_to_a_bytes,
+                send = stats.to_tunnel,
+                recv = stats.from_tunnel,
                 error = %err,
                 "tcp connect"
             );

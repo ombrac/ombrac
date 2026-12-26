@@ -1,9 +1,13 @@
 use std::future::Future;
 use std::io::Result;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
 
 use auto_impl::auto_impl;
+use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_util::io::poll_read_buf;
 
 pub mod io;
 #[cfg(feature = "quic")]
@@ -32,9 +36,43 @@ pub trait Acceptor: Send + Sync + 'static {
     fn accept(&self) -> impl Future<Output = Result<Self::Connection>> + Send;
 }
 
+/// A stream of a [`Connection`]
+///
+/// Data is usually kept in pieces that can be passed on without copying them.
+/// The provided methods copy, and are enough for streams that can't do that.
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + Sync {
+    /// Takes received data, at most one piece per element of `pieces`
+    ///
+    /// Returns the number of pieces, which is 0 only at the end of the stream.
+    fn poll_read_pieces(
+        &mut self,
+        cx: &mut Context<'_>,
+        pieces: &mut [Bytes],
+    ) -> Poll<Result<usize>> {
+        let mut buf = BytesMut::with_capacity(16 * 1024);
+        if ready!(poll_read_buf(Pin::new(self), cx, &mut buf))? == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        pieces[0] = buf.freeze();
+        Poll::Ready(Ok(1))
+    }
+
+    /// Sends the first part of `data`, as much as there is room for, and
+    /// removes it
+    fn poll_write_piece(&mut self, cx: &mut Context<'_>, data: &mut Bytes) -> Poll<Result<()>> {
+        let written = ready!(Pin::new(self).poll_write(cx, data))?;
+        data.advance(written);
+        Poll::Ready(Ok(()))
+    }
+
+    /// Ends both directions without completing them, so that the peer does not
+    /// mistake what it received for everything
+    fn abort(&mut self) {}
+}
+
 #[auto_impl(&, Arc, Box)]
 pub trait Connection: Send + Sync + 'static {
-    type Stream: AsyncRead + AsyncWrite + Unpin + Send + Sync;
+    type Stream: Stream;
     fn id(&self) -> usize;
     fn close(&self, error_code: u32, reason: &[u8]);
     fn remote_address(&self) -> Result<SocketAddr>;
@@ -45,7 +83,7 @@ pub trait Connection: Send + Sync + 'static {
     #[cfg(feature = "datagram")]
     fn max_datagram_size(&self) -> Option<usize>;
     #[cfg(feature = "datagram")]
-    fn send_datagram(&self, data: bytes::Bytes) -> impl Future<Output = Result<()>> + Send;
+    fn send_datagram(&self, data: Bytes) -> impl Future<Output = Result<()>> + Send;
     #[cfg(feature = "datagram")]
-    fn read_datagram(&self) -> impl Future<Output = Result<bytes::Bytes>> + Send;
+    fn read_datagram(&self) -> impl Future<Output = Result<Bytes>> + Send;
 }

@@ -281,6 +281,7 @@ impl OmbracClient {
         info!("starting http/https endpoint, listening on {bind_addr}");
 
         HttpServer::new(ombrac)
+            .fast_open(config.endpoint.fast_open.unwrap_or(true))
             .accept_loop(socket, async {
                 let _ = shutdown_rx.recv().await;
             })
@@ -302,6 +303,7 @@ impl OmbracClient {
         info!("starting socks endpoint, listening on {bind_addr}");
 
         SocksServer::new(ombrac)
+            .fast_open(config.endpoint.fast_open.unwrap_or(true))
             .run(socket, async {
                 let _ = shutdown_rx.recv().await;
             })

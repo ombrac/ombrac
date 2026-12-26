@@ -16,16 +16,15 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tokio_util::codec::Framed;
 
-use ombrac::codec::{ClientMessage, ServerMessage, length_codec};
+use ombrac::codec::{ClientMessage, encode_message, length_codec};
 use ombrac::metrics::Metrics;
 use ombrac::protocol::{
-    self, Address, ClientConnect, ClientHello, ConnectErrorKind, PROTOCOL_VERSION, Secret,
-    ServerAuthResponse, ServerConnectResponse,
+    self, Address, ClientConnect, ClientHello, PROTOCOL_VERSION, Secret, ServerAuthResponse,
 };
 use ombrac_macros::{error, warn};
 use ombrac_transport::{Connection, Initiator};
 
-pub use stream::BufferedStream;
+pub use stream::TunnelStream;
 
 #[cfg(feature = "datagram")]
 pub use datagram::{UdpDispatcher, UdpSession};
@@ -133,113 +132,35 @@ where
         self.metrics.clone()
     }
 
-    /// Opens a new bidirectional stream for TCP-like communication.
+    /// Opens a stream to a destination, and waits until the server is connected
+    /// to it.
     ///
-    /// This method negotiates a new stream with the server, which will then
-    /// connect to the specified destination address. It waits for the server's
-    /// connection response before returning, ensuring proper TCP state handling.
+    /// # Errors
     ///
-    /// The returned stream is wrapped in a `BufferedStream` to ensure that any
-    /// data remaining in the protocol framing buffer is read first, preventing
-    /// data loss when transitioning from message-based to raw stream communication.
+    /// Returns the reason if the server could not reach the destination.
     pub async fn open_bidirectional(
         &self,
         dest_addr: Address,
-    ) -> io::Result<BufferedStream<C::Stream>> {
+    ) -> io::Result<TunnelStream<C::Stream>> {
+        let mut stream = self.open_early(dest_addr).await?;
+        stream.connected().await?;
+        Ok(stream)
+    }
+
+    /// Opens a stream to a destination without waiting for the server, which
+    /// saves a round trip.
+    ///
+    /// Data can be written right away. If the server can't reach the
+    /// destination, reading from the stream fails with the reason.
+    pub async fn open_early(&self, dest_addr: Address) -> io::Result<TunnelStream<C::Stream>> {
+        let request = ClientMessage::Connect(ClientConnect { address: dest_addr });
+        let request = encode_message(&request)?;
+
         let mut stream = self
             .with_retry(|conn| async move { conn.open_bidirectional().await })
             .await?;
-
-        // Use Framed codec for consistent message framing
-        let mut framed = Framed::new(&mut stream, length_codec());
-
-        // Send connection request
-        let connect_message = ClientMessage::Connect(ClientConnect {
-            address: dest_addr.clone(),
-        });
-        framed.send(protocol::encode(&connect_message)?).await?;
-
-        // Wait for the server's connection response
-        // Framed automatically reads the length prefix and validates frame size
-        let payload = match framed.next().await {
-            Some(Ok(payload)) => payload,
-            Some(Err(e)) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("failed to read server response: {}", e),
-                ));
-            }
-            None => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "stream closed before receiving server response",
-                ));
-            }
-        };
-
-        let message: ServerMessage = protocol::decode(&payload)?;
-        let response = match message {
-            ServerMessage::ConnectResponse(response) => response,
-            #[allow(unreachable_patterns)]
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "expected connect response message",
-                ));
-            }
-        };
-
-        // Extract any buffered data from Framed before dropping it
-        // This ensures we don't lose any data that might be in the read/write buffers.
-        // In this request-response protocol, we expect:
-        // - read_buf to be empty (we've read the complete response)
-        // - write_buf to be empty (send() should have flushed the request)
-        let parts = framed.into_parts();
-
-        // Verify write buffer is empty (send() should have flushed, but verify for safety)
-        if !parts.write_buf.is_empty() {
-            // This indicates send() didn't complete properly - this is a serious error
-            return Err(io::Error::other(format!(
-                "write buffer not empty after send: {} bytes remaining - data may be lost",
-                parts.write_buf.len()
-            )));
-        }
-
-        // Extract any remaining buffered read data
-        // This data may be present if the server sent additional data immediately after
-        // the connection response. We preserve it by wrapping the stream in BufferedStream.
-        let buffered_data = if !parts.read_buf.is_empty() {
-            Bytes::copy_from_slice(&parts.read_buf)
-        } else {
-            Bytes::new()
-        };
-
-        match response {
-            ServerConnectResponse::Ok => {
-                // Connection successful - return the stream wrapped in BufferedStream
-                // to ensure any buffered data is read first
-                self.metrics
-                    .counters()
-                    .streams_opened
-                    .fetch_add(1, Ordering::Relaxed);
-                Ok(BufferedStream::new(stream, buffered_data))
-            }
-            ServerConnectResponse::Err { kind, message } => {
-                // Connection failed - return appropriate error
-                self.metrics
-                    .counters()
-                    .streams_failed
-                    .fetch_add(1, Ordering::Relaxed);
-                let error_kind = match kind {
-                    ConnectErrorKind::ConnectionRefused => io::ErrorKind::ConnectionRefused,
-                    ConnectErrorKind::NetworkUnreachable => io::ErrorKind::NetworkUnreachable,
-                    ConnectErrorKind::HostUnreachable => io::ErrorKind::HostUnreachable,
-                    ConnectErrorKind::TimedOut => io::ErrorKind::TimedOut,
-                    ConnectErrorKind::Other => io::ErrorKind::Other,
-                };
-                Err(io::Error::new(error_kind, message))
-            }
-        }
+        stream.write_all(&request).await?;
+        Ok(TunnelStream::new(stream, self.metrics()))
     }
 
     /// Gets a reference to the current connection.

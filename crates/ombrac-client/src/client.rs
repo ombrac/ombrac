@@ -11,8 +11,7 @@ use ombrac::metrics::Metrics;
 use ombrac::protocol::{Address, Secret};
 use ombrac_transport::{Connection, Initiator};
 
-use crate::connection::BufferedStream;
-use crate::connection::ClientConnection;
+use crate::connection::{ClientConnection, TunnelStream};
 #[cfg(feature = "datagram")]
 use crate::connection::{UdpDispatcher, UdpSession};
 
@@ -101,20 +100,22 @@ where
         )
     }
 
-    /// Opens a new bidirectional stream for TCP-like communication.
-    ///
-    /// This method negotiates a new stream with the server, which will then
-    /// connect to the specified destination address. It waits for the server's
-    /// connection response before returning, ensuring proper TCP state handling.
-    ///
-    /// The returned stream is wrapped in a `BufferedStream` to ensure that any
-    /// data remaining in the protocol framing buffer is read first, preventing
-    /// data loss when transitioning from message-based to raw stream communication.
+    /// Opens a stream to a destination, and waits until the server is connected
+    /// to it.
     pub async fn open_bidirectional(
         &self,
         dest_addr: Address,
-    ) -> io::Result<BufferedStream<C::Stream>> {
+    ) -> io::Result<TunnelStream<C::Stream>> {
         self.connection.open_bidirectional(dest_addr).await
+    }
+
+    /// Opens a stream to a destination without waiting for the server, which
+    /// saves a round trip.
+    ///
+    /// Data can be written right away. If the server can't reach the
+    /// destination, reading from the stream fails with the reason.
+    pub async fn open_early(&self, dest_addr: Address) -> io::Result<TunnelStream<C::Stream>> {
+        self.connection.open_early(dest_addr).await
     }
 
     /// Rebind the transport to a new socket to ensure a clean state for reconnection.

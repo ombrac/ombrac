@@ -1,7 +1,16 @@
-use serde::{Deserialize, Serialize};
-pub use tokio_util::codec::LengthDelimitedCodec;
+use std::future::poll_fn;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
 
-use crate::protocol::{ClientConnect, ClientHello, ServerConnectResponse};
+use bytes::{BufMut, Bytes, BytesMut};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use tokio::io::AsyncRead;
+pub use tokio_util::codec::LengthDelimitedCodec;
+use tokio_util::io::poll_read_buf;
+
+use crate::protocol::{self, ClientConnect, ClientHello, ServerConnectResponse};
 
 /// Maximum frame length for the control plane codec.
 ///
@@ -63,6 +72,72 @@ pub fn length_codec() -> LengthDelimitedCodec {
 /// Length prefix size in bytes (u32 = 4 bytes)
 pub const LENGTH_PREFIX_SIZE: usize = 4;
 
+/// Encodes a message with the length prefix that [`length_codec`] uses.
+pub fn encode_message<T: Serialize>(message: &T) -> io::Result<Bytes> {
+    let payload = protocol::encode(message)?;
+    let mut frame = BytesMut::with_capacity(LENGTH_PREFIX_SIZE + payload.len());
+    frame.put_u32(payload.len() as u32);
+    frame.put_slice(&payload);
+    Ok(frame.freeze())
+}
+
+/// Reads one message.
+///
+/// In contrast to a [`Framed`](tokio_util::codec::Framed) stream it takes
+/// nothing that follows the message, so that the stream can be used directly
+/// afterwards.
+#[derive(Debug, Default)]
+pub struct MessageReader {
+    frame: BytesMut,
+}
+
+impl MessageReader {
+    pub fn poll_read<S, T>(&mut self, cx: &mut Context<'_>, stream: &mut S) -> Poll<io::Result<T>>
+    where
+        S: AsyncRead + Unpin,
+        T: DeserializeOwned,
+    {
+        loop {
+            let size = match self.frame.first_chunk() {
+                Some(prefix) => {
+                    let length = u32::from_be_bytes(*prefix) as usize;
+                    if length > MAX_CONTROL_FRAME_LENGTH {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "message is too long",
+                        )));
+                    }
+                    LENGTH_PREFIX_SIZE + length
+                }
+                None => LENGTH_PREFIX_SIZE,
+            };
+            let missing = size - self.frame.len();
+            if missing == 0 {
+                return Poll::Ready(protocol::decode(&self.frame[LENGTH_PREFIX_SIZE..]));
+            }
+            let mut buf = (&mut self.frame).limit(missing);
+            if ready!(poll_read_buf(Pin::new(&mut *stream), cx, &mut buf))? == 0 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "stream closed before a complete message arrived",
+                )));
+            }
+        }
+    }
+}
+
+/// Reads one message, and nothing that follows it.
+///
+/// Not cancel safe, because a part of the message may be lost.
+pub async fn read_message<S, T>(stream: &mut S) -> io::Result<T>
+where
+    S: AsyncRead + Unpin,
+    T: DeserializeOwned,
+{
+    let mut reader = MessageReader::default();
+    poll_fn(|cx| reader.poll_read(cx, stream)).await
+}
+
 #[cfg(test)]
 mod tests {
     use bytes::{Bytes, BytesMut};
@@ -72,6 +147,42 @@ mod tests {
     use crate::protocol::{
         ClientHello, ConnectErrorKind, PROTOCOL_VERSION, ServerConnectResponse, decode, encode,
     };
+
+    #[tokio::test]
+    async fn read_message_takes_no_more_than_the_message() {
+        let message = ServerConnectResponse::Err {
+            kind: ConnectErrorKind::TimedOut,
+            message: "too slow".into(),
+        };
+        let mut data = encode_message(&message).unwrap().to_vec();
+        // The same format as the codec
+        let mut buf = BytesMut::from(&data[..]);
+        let payload = length_codec().decode(&mut buf).unwrap().unwrap();
+        assert_eq!(decode::<ServerConnectResponse>(&payload).unwrap(), message);
+
+        data.extend_from_slice(b"more");
+        let mut stream = &data[..];
+        let read: ServerConnectResponse = read_message(&mut stream).await.unwrap();
+        assert_eq!(read, message);
+        assert_eq!(stream, b"more");
+    }
+
+    #[tokio::test]
+    async fn read_message_rejects_what_is_incomplete_or_too_long() {
+        let data = encode_message(&ServerConnectResponse::Ok).unwrap();
+        for len in 0..data.len() {
+            let error = read_message::<_, ServerConnectResponse>(&mut &data[..len])
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        }
+
+        let length = (MAX_CONTROL_FRAME_LENGTH as u32 + 1).to_be_bytes();
+        let error = read_message::<_, ServerConnectResponse>(&mut &length[..])
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
 
     // ── Group G: length_codec() encoder / decoder ────────────────────────────
 

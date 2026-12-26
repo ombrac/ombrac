@@ -31,11 +31,9 @@ quic = [
 
 [dependencies]
 ombrac-macros = { workspace = true }
-futures = { workspace = true }
 bytes = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "io-util", "macros", "net", "time"] }
-tokio-util = { workspace = true }
-arc-swap = { workspace = true }
+tokio-util = { workspace = true, features = ["io"] }
 thiserror = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 async-channel = { workspace = true, features = ["std"] }
@@ -49,6 +47,8 @@ rcgen = { workspace = true, features = ["crypto", "aws_lc_rs"], optional = true 
 socket2 = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

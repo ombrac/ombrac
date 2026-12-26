@@ -97,7 +97,19 @@ impl SendStream {
     ///
     /// This method is cancellation safe. If this does not resolve, no bytes were written.
     pub async fn write_chunks(&mut self, bufs: &mut [Bytes]) -> Result<Written, WriteError> {
-        poll_fn(|cx| self.execute_poll(cx, |s| s.write_chunks(bufs))).await
+        poll_fn(|cx| self.poll_write_chunks(cx, bufs)).await
+    }
+
+    /// Attempts to write [`Bytes`] into this stream, see [`Self::write_chunks`]
+    ///
+    /// If there is no room for more data, this returns `Poll::Pending` and arranges for the
+    /// current task (via `cx.waker()`) to be notified when there is.
+    pub fn poll_write_chunks(
+        &mut self,
+        cx: &mut Context,
+        bufs: &mut [Bytes],
+    ) -> Poll<Result<Written, WriteError>> {
+        self.execute_poll(cx, |s| s.write_chunks(bufs))
     }
 
     /// Write a single [`Bytes`] into this stream in its entirety

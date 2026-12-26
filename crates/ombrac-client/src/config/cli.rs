@@ -70,6 +70,13 @@ pub struct CliEndpointConfig {
     #[clap(long, value_name = "ADDR", help_heading = "Endpoint")]
     pub socks: Option<SocketAddr>,
 
+    /// Report success to HTTP and SOCKS clients before the server has reached
+    /// the destination, if that is a domain. Saves a round trip, but a failure
+    /// shows as a connection that is reset [default: true]
+    #[cfg(any(feature = "endpoint-http", feature = "endpoint-socks"))]
+    #[clap(long, value_name = "BOOL", help_heading = "Endpoint")]
+    pub fast_open: Option<bool>,
+
     #[cfg(feature = "endpoint-tun")]
     #[clap(flatten)]
     pub tun: Option<CliTunConfig>,
@@ -83,6 +90,8 @@ impl CliEndpointConfig {
             http: self.http,
             #[cfg(feature = "endpoint-socks")]
             socks: self.socks,
+            #[cfg(any(feature = "endpoint-http", feature = "endpoint-socks"))]
+            fast_open: self.fast_open,
             #[cfg(feature = "endpoint-tun")]
             tun: self.tun.map(|t| t.into_tun_config()),
         }

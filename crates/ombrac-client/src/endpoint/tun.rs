@@ -20,6 +20,7 @@ use ombrac_netstack::{
     tcp::{TcpConnection, TcpStream},
     udp::{SplitWrite, UdpPacket, UdpTunnel},
 };
+use ombrac_transport::io::relay;
 use ombrac_transport::quic::Connection as QuicConnection;
 use ombrac_transport::quic::client::Client as QuicClient;
 
@@ -398,26 +399,29 @@ impl Tun {
             )));
         }
 
-        let mut remote_stream = self.client.open_bidirectional(target_addr.clone()).await?;
+        // The application believes that it is connected already, so there is
+        // nothing to gain from waiting for the server.
+        let mut remote_stream = self.client.open_early(target_addr.clone()).await?;
 
-        match ombrac_transport::io::copy_bidirectional(&mut stream, &mut remote_stream).await {
-            Ok(stats) => {
+        let (stats, result) = relay(&mut stream, &mut remote_stream).await;
+        match result {
+            Ok(()) => {
                 info!(
                     src_addr = %local_addr,
                     fake_addr = %fake_remote_addr,
                     dst_addr = %target_addr,
-                    send = stats.a_to_b_bytes,
-                    recv = stats.b_to_a_bytes,
+                    send = stats.to_tunnel,
+                    recv = stats.from_tunnel,
                     "tcp connect"
                 );
             }
-            Err((err, stats)) => {
+            Err(err) => {
                 error!(
                     src_addr = %local_addr,
                     fake_addr = %fake_remote_addr,
                     dst_addr = %target_addr,
-                    send = stats.a_to_b_bytes,
-                    recv = stats.b_to_a_bytes,
+                    send = stats.to_tunnel,
+                    recv = stats.from_tunnel,
                     error = %err,
                     "tcp connect"
                 );
