@@ -384,6 +384,7 @@ impl Bbr {
         self.aggregation.update(self.round_count, extra);
     }
 
+    /// Returns whether the queue has to run empty to see the round trip time without it
     fn update_min_rtt(&mut self, now: Instant, rtt: Duration) -> bool {
         self.round.min_rtt = Some(self.round.min_rtt.map_or(rtt, |min| min.min(rtt)));
         let expired = now.saturating_duration_since(self.min_rtt_at) > MIN_RTT_EXPIRY;
@@ -394,11 +395,13 @@ impl Bbr {
                 }
             }
             _ => {
-                self.min_rtt = Some(rtt);
+                self.min_rtt = self.round.min_rtt;
                 self.min_rtt_at = now;
             }
         }
-        expired
+        // Whoever sends less than allowed does not build a queue. Holding packets back would only
+        // delay them.
+        expired && !self.round.app_limited
     }
 
     /// Whether a packet with this round trip time had to wait
@@ -707,9 +710,12 @@ mod tests {
     const MTU: u64 = 1200;
     const TICK: Duration = Duration::from_millis(1);
 
-    /// A sender with endless data
     struct Sender {
         controller: Box<dyn Controller>,
+        /// Bytes per second that there are to send, and bytes that wait. Endless by default.
+        app: Option<(f64, f64)>,
+        /// The most bytes that waited
+        max_backlog: f64,
         tokens: f64,
         sent: u64,
         in_flight: u64,
@@ -724,6 +730,8 @@ mod tests {
         fn new(controller: Box<dyn Controller>, now: Instant) -> Self {
             Self {
                 controller,
+                app: None,
+                max_backlog: 0.0,
                 tokens: 0.0,
                 sent: 0,
                 in_flight: 0,
@@ -838,7 +846,17 @@ mod tests {
             };
             let step = rate * TICK.as_secs_f64();
             sender.tokens = (sender.tokens + step).min(4.0 * step.max(MTU as f64));
+            if let Some((rate, backlog)) = &mut sender.app {
+                *backlog += *rate * TICK.as_secs_f64();
+            }
             while sender.tokens >= MTU as f64 && sender.in_flight + MTU <= window {
+                if let Some((_, backlog)) = &mut sender.app {
+                    if *backlog < MTU as f64 {
+                        sender.controller.on_app_limited(self.now);
+                        break;
+                    }
+                    *backlog -= MTU as f64;
+                }
                 sender.tokens -= MTU as f64;
                 sender.sent += 1;
                 sender.in_flight += MTU;
@@ -853,6 +871,9 @@ mod tests {
                     .packets
                     .push_back((self.free_at + self.rtt, self.now, lost));
                 sender.controller.on_sent(self.now, MTU, sender.sent);
+            }
+            if let Some((_, backlog)) = sender.app {
+                sender.max_backlog = sender.max_backlog.max(backlog);
             }
         }
 
@@ -894,6 +915,21 @@ mod tests {
         // Compared to what the path holds without a queue
         let lost = link.senders[0].lost as f64 / (link.rate * 0.15);
         assert!(lost < 0.8, "lost {lost}");
+    }
+
+    #[test]
+    fn a_steady_flow_below_the_bandwidth_does_not_wait() {
+        let mut link = Link::new(50.0, 50);
+        let rate = 1e6;
+        link.senders[0].app = Some((rate, 0.0));
+        link.run(5.0);
+        // The old round trip time will not be seen again.
+        link.rtt = Duration::from_millis(60);
+        link.senders[0].max_backlog = 0.0;
+        link.run(30.0);
+        let waited = link.senders[0].max_backlog / rate;
+        assert!(waited < 0.01, "waited {waited} s");
+        assert!(link.bbr().min_rtt.unwrap() >= link.rtt);
     }
 
     #[test]
