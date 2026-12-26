@@ -403,8 +403,6 @@ async fn e2e_flow_control_windows_limit_unread_data() {
         unread_bytes_accepted(by_connection, default()).await,
         LIMIT as usize
     );
-    assert_eq!(
-        unread_bytes_accepted(raised, default()).await,
-        4 * 1024 * 1024
-    );
+    // More is only for streams that are read
+    assert_eq!(unread_bytes_accepted(raised, default()).await, 1024 * 1024);
 }

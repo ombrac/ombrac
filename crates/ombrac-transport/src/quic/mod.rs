@@ -96,7 +96,8 @@ impl TransportConfig {
     }
 
     /// Maximum bytes the peer may send on one stream before they are read.
-    /// Caps single-stream throughput at roughly `value / RTT`.
+    /// Streams start with less, and get more when they are read fast enough to
+    /// need it. Caps single-stream throughput at roughly `value / RTT`.
     pub fn stream_receive_window(&mut self, value: u64) -> Result<&mut Self> {
         self.0.stream_receive_window(window(value)?);
         Ok(self)
@@ -110,23 +111,25 @@ impl TransportConfig {
     }
 
     /// Maximum unacknowledged bytes to buffer for sending on a connection.
+    /// Data that waits to be sent is limited to much less than that.
     pub fn send_window(&mut self, value: u64) -> Result<&mut Self> {
         self.0.send_window(window(value)?.into_inner());
         Ok(self)
     }
 }
 
-/// Default stream receive window, in bytes. One stream reaches about
-/// `window / RTT`, so 8 MiB allows 440 Mbps at 150 ms.
+/// Default limit of the stream receive window, in bytes. One stream reaches
+/// about `window / RTT`, so 64 MiB allows more than 2 Gbps at 200 ms. Streams
+/// only get as much as the path needs, so this does not cost memory elsewhere.
 #[cfg(not(target_os = "ios"))]
-pub const DEFAULT_STREAM_RECEIVE_WINDOW: u64 = 8 * 1024 * 1024;
-/// Default send window of a connection, in bytes. Larger values were not
-/// faster at 1 Gbps and 150 ms, but took several times the memory.
+pub const DEFAULT_STREAM_RECEIVE_WINDOW: u64 = 64 * 1024 * 1024;
+/// Default send window of a connection, in bytes. Data has to be kept until it
+/// is acknowledged, so this limits the speed in the same way.
 #[cfg(not(target_os = "ios"))]
-pub const DEFAULT_SEND_WINDOW: u64 = 20 * 1024 * 1024;
+pub const DEFAULT_SEND_WINDOW: u64 = 64 * 1024 * 1024;
 
 // iOS ends a network extension that uses more than about 50 MB, which a few
-// full 8 MiB windows would exceed. Stay with the defaults of quinn there.
+// large windows would exceed.
 #[cfg(target_os = "ios")]
 pub const DEFAULT_STREAM_RECEIVE_WINDOW: u64 = 1_250_000;
 #[cfg(target_os = "ios")]

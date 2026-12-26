@@ -1,5 +1,6 @@
 use std::collections::hash_map::Entry;
 use std::mem;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use tracing::debug;
@@ -15,6 +16,10 @@ pub(super) struct Recv {
     // NB: when adding or removing fields, remember to update `reinit`.
     state: RecvState,
     pub(super) assembler: Assembler,
+    /// How far the peer may send beyond what was read. Grows with the rate at which data is read.
+    pub(super) window: u64,
+    /// When the current measurement of that rate began, and the bytes read until then
+    measured: Option<(Instant, u64)>,
     sent_max_stream_data: u64,
     pub(super) end: u64,
     pub(super) stopped: bool,
@@ -25,6 +30,8 @@ impl Recv {
         Box::new(Self {
             state: RecvState::default(),
             assembler: Assembler::new(),
+            window: initial_max_data,
+            measured: None,
             sent_max_stream_data: initial_max_data,
             end: 0,
             stopped: false,
@@ -35,6 +42,8 @@ impl Recv {
     pub(super) fn reinit(&mut self, initial_max_data: u64) {
         self.state = RecvState::default();
         self.assembler.reinit();
+        self.window = initial_max_data;
+        self.measured = None;
         self.sent_max_stream_data = initial_max_data;
         self.end = 0;
         self.stopped = false;
@@ -102,6 +111,38 @@ impl Recv {
         Ok((read_credits, ShouldTransmit(self.is_receiving())))
     }
 
+    /// Grow the window to what the data read in the last round trip calls for
+    ///
+    /// Called when data arrives. A window starts with at least `known`, which other streams of the
+    /// connection turned out to need. Returns the new size if it grew.
+    pub(super) fn grow_window(
+        &mut self,
+        now: Instant,
+        rtt: Duration,
+        known: u64,
+        limit: u64,
+    ) -> Option<u64> {
+        let read = self.assembler.bytes_read();
+        let Some((start, read_before)) = self.measured else {
+            self.measured = Some((now, read));
+            self.window = self.window.max(known);
+            return None;
+        };
+        let elapsed = now.saturating_duration_since(start);
+        if elapsed < rtt {
+            return None;
+        }
+        self.measured = Some((now, read));
+        let round_trips = elapsed.as_secs_f64() / rtt.as_secs_f64().max(1e-6);
+        let per_round_trip = (read - read_before) as f64 / round_trips;
+        let window = ((per_round_trip * WINDOW_ROUND_TRIPS) as u64).min(limit);
+        if window <= self.window {
+            return None;
+        }
+        self.window = window;
+        Some(window)
+    }
+
     /// Returns the window that should be advertised in a `MAX_STREAM_DATA` frame
     ///
     /// The method returns a tuple which consists of the window that should be
@@ -109,18 +150,17 @@ impl Recv {
     /// transmission of the value is recommended. If the boolean value is
     /// `false` the new window should only be transmitted if a previous transmission
     /// had failed.
-    pub(super) fn max_stream_data(&mut self, stream_receive_window: u64) -> (u64, ShouldTransmit) {
-        let max_stream_data = self.assembler.bytes_read() + stream_receive_window;
+    pub(super) fn max_stream_data(&self) -> (u64, ShouldTransmit) {
+        let max_stream_data = self.assembler.bytes_read() + self.window;
 
         // Only announce a window update if it's significant enough
         // to make it worthwhile sending a MAX_STREAM_DATA frame.
-        // We use here a fraction of the configured stream receive window to make
-        // the decision, and accommodate for streams using bigger windows requiring
-        // less updates. A fixed size would also work - but it would need to be
-        // smaller than `stream_receive_window` in order to make sure the stream
-        // does not get stuck.
+        // We use here a fraction of the window to make the decision, so that
+        // streams using bigger windows require less updates. A fixed size would
+        // also work - but it would need to be smaller than the window in order
+        // to make sure the stream does not get stuck.
         let diff = max_stream_data - self.sent_max_stream_data;
-        let transmit = self.can_send_flow_control() && diff >= (stream_receive_window / 8);
+        let transmit = self.can_send_flow_control() && diff >= (self.window / 8);
         (max_stream_data, ShouldTransmit(transmit))
     }
 
@@ -233,6 +273,14 @@ impl Recv {
     }
 }
 
+/// Size of a receive window, in what the application reads during a round trip
+///
+/// Data that was sent takes one round trip until the sender hears that it was read. A lost packet
+/// takes another one to be sent again, and nothing after it can be read until then. If the window
+/// is no larger than that, each loss stops the transfer. The rest leaves room for the rate to grow
+/// and for packets that are lost twice.
+const WINDOW_ROUND_TRIPS: f64 = 4.0;
+
 /// Chunks returned from [`RecvStream::read()`][crate::proto::RecvStream::read].
 ///
 /// ### Note: Finalization Needed
@@ -263,7 +311,7 @@ impl<'a> Chunks<'a> {
             Entry::Vacant(_) => return Err(ReadableError::ClosedStream),
         };
 
-        let recv = match get_or_insert_recv(streams.stream_receive_window)(entry.get_mut()).stopped
+        let recv = match get_or_insert_recv(streams.initial_stream_window)(entry.get_mut()).stopped
         {
             true => return Err(ReadableError::ClosedStream),
             false => entry.remove().unwrap().into_inner(), // this can't fail due to the previous get_or_insert_with
@@ -357,8 +405,8 @@ impl<'a> Chunks<'a> {
         let mut should_transmit = self.streams.queue_max_stream_id(self.pending);
 
         // If the stream hasn't finished, we may need to issue stream-level flow control credit
-        if let ChunksState::Readable(mut rs) = state {
-            let (_, max_stream_data) = rs.max_stream_data(self.streams.stream_receive_window);
+        if let ChunksState::Readable(rs) = state {
+            let (_, max_stream_data) = rs.max_stream_data();
             should_transmit |= max_stream_data.0;
             if max_stream_data.0 {
                 self.pending.max_stream_data.insert(self.id);
@@ -467,7 +515,7 @@ mod tests {
             "full connection flow control credit is issued by stop"
         );
 
-        let (max_stream_data, transmit) = s.max_stream_data(RECV_WINDOW);
+        let (max_stream_data, transmit) = s.max_stream_data();
         assert!(!transmit.should_transmit());
         assert_eq!(
             max_stream_data, RECV_WINDOW,
@@ -492,7 +540,7 @@ mod tests {
         assert_eq!(new_bytes, RECV_WINDOW - (INITIAL_OFFSET + INITIAL_BYTES));
         assert!(!is_closed);
 
-        let (max_stream_data, transmit) = s.max_stream_data(RECV_WINDOW);
+        let (max_stream_data, transmit) = s.max_stream_data();
         assert!(!transmit.should_transmit());
         assert_eq!(
             max_stream_data, RECV_WINDOW,
@@ -519,11 +567,51 @@ mod tests {
         );
         assert!(!is_closed);
 
-        let (max_stream_data, transmit) = s.max_stream_data(RECV_WINDOW);
+        let (max_stream_data, transmit) = s.max_stream_data();
         assert!(!transmit.should_transmit());
         assert_eq!(
             max_stream_data, RECV_WINDOW,
             "stream flow control credit isn't issued after stop"
         );
+    }
+
+    #[test]
+    fn window_follows_what_is_read() {
+        const RTT: Duration = Duration::from_millis(100);
+        const INITIAL: u64 = 100;
+        const LIMIT: u64 = 10_000;
+        let mut now = Instant::now();
+        let mut s = Recv::new(INITIAL);
+        let mut offset = 0;
+        // One round trip in which `len` bytes arrive and are read
+        let mut round_trip = |s: &mut Recv, len: usize| {
+            now += RTT;
+            s.assembler
+                .insert(offset, Bytes::from(vec![0; len]), len)
+                .unwrap();
+            offset += len as u64;
+            while s.assembler.read(usize::MAX).is_some() {}
+            s.grow_window(now, RTT, 0, LIMIT)
+        };
+
+        assert_eq!(round_trip(&mut s, 50), None, "the first call only starts");
+        assert_eq!(round_trip(&mut s, 10), None, "the window is large enough");
+        assert_eq!(s.window, INITIAL);
+        assert_eq!(round_trip(&mut s, 100), Some(400));
+        assert_eq!(round_trip(&mut s, 400), Some(1600));
+        assert_eq!(round_trip(&mut s, 0), None, "it never shrinks");
+        assert_eq!(s.window, 1600);
+        assert_eq!(round_trip(&mut s, 5000), Some(LIMIT));
+
+        let (max, transmit) = s.max_stream_data();
+        assert_eq!(max, 5560 + LIMIT);
+        assert!(transmit.should_transmit());
+    }
+
+    #[test]
+    fn new_streams_get_the_window_that_others_needed() {
+        let mut s = Recv::new(100);
+        s.grow_window(Instant::now(), Duration::from_millis(100), 700, 10_000);
+        assert_eq!(s.window, 700);
     }
 }

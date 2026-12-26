@@ -187,6 +187,11 @@ impl SendBuffer {
         self.offset
     }
 
+    /// Bytes that have not been sent yet
+    pub(super) fn unsent(&self) -> u64 {
+        self.offset - self.unsent
+    }
+
     /// Whether all sent data has been acknowledged
     pub(super) fn is_fully_acked(&self) -> bool {
         self.unacked_len == 0

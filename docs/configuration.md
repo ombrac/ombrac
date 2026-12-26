@@ -20,11 +20,13 @@ For self-signed or private CA setups, generate a CA and sign a server certificat
 
 ## Flow-control windows
 
-A single stream cannot go faster than about `stream_receive_window / RTT`. The default of 8 MiB allows about 670 Mbps at 100 ms and 330 Mbps at 200 ms. To go faster, raise it on the **receiving** side: the client for downloads, the server for uploads.
+The windows adapt to the path, and there is usually no need to change them. The settings are upper limits.
 
-`send_window` applies to the **sending** side and limits all streams of a connection together, in the same way. Keep it at least as large as the other side's `stream_receive_window`.
+`stream_receive_window` is the most that one stream may receive before somebody reads it. A stream starts with 1 MiB and gets more when it is read so fast that the path needs it, which only happens on links that are both fast and long. A single stream cannot go faster than about `stream_receive_window / RTT`, so the default of 64 MiB allows about 2.7 Gbps at 200 ms. To go faster, raise it on the **receiving** side: the client for downloads, the server for uploads.
 
-Windows cost memory, because a stream can hold up to `stream_receive_window` bytes that nobody has read yet, and a connection up to `send_window` bytes that are not acknowledged yet. On a server with little memory and many clients, lower both.
+`send_window` applies to the **sending** side and limits all streams of a connection together. The sender keeps data until it is acknowledged, so this also limits the speed to about `send_window / RTT`. Data that has not been sent yet is limited to about 1 MiB in any case.
+
+What the path holds has to fit into memory: 1 Gbps at 150 ms takes about 20 MB on each side. On a server with little memory and many clients that are far away, lower both settings.
 
 `receive_window` limits the unread bytes of all streams of a connection together. It has no limit by default, because a few paused downloads could otherwise use it up and stall every other stream.
 
@@ -90,9 +92,9 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
 | `idle_timeout` | integer | Idle timeout before closing connection (ms) | `30000` |
 | `keep_alive` | integer | Keep-alive interval (ms) | `8000` |
 | `max_streams` | integer | Max simultaneous bidirectional streams | `1000` |
-| `stream_receive_window` | integer | Per-stream receive window (bytes); see [Flow-control windows](#flow-control-windows) | `8388608` |
+| `stream_receive_window` | integer | Largest per-stream receive window (bytes); see [Flow-control windows](#flow-control-windows) | `67108864` |
 | `receive_window` | integer | Receive window for the whole connection (bytes) | *(unlimited)* |
-| `send_window` | integer | Max unacknowledged bytes buffered for sending, whole connection | `20971520` |
+| `send_window` | integer | Max unacknowledged bytes buffered for sending, whole connection | `67108864` |
 
 **`connection`**
 
@@ -179,9 +181,9 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
 | `idle_timeout` | integer | Idle timeout before closing connection (ms) | `30000` |
 | `keep_alive` | integer | Keep-alive interval (ms) | `8000` |
 | `max_streams` | integer | Max simultaneous bidirectional streams | `100` |
-| `stream_receive_window` | integer | Per-stream receive window (bytes); see [Flow-control windows](#flow-control-windows) | `8388608` |
+| `stream_receive_window` | integer | Largest per-stream receive window (bytes); see [Flow-control windows](#flow-control-windows) | `67108864` |
 | `receive_window` | integer | Receive window for the whole connection (bytes) | *(unlimited)* |
-| `send_window` | integer | Max unacknowledged bytes buffered for sending, whole connection | `20971520` |
+| `send_window` | integer | Max unacknowledged bytes buffered for sending, whole connection | `67108864` |
 
 **`logging`**
 

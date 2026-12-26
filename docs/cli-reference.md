@@ -33,9 +33,9 @@ Options:
 | `--idle-timeout <MS>` | Idle timeout before closing connection | `30000` |
 | `--keep-alive <MS>` | Keep-alive interval | `8000` |
 | `--max-streams <NUM>` | Max simultaneous bidirectional streams | `1000` |
-| `--stream-receive-window <BYTES>` | Per-stream receive window; caps one stream at about window / RTT | `8388608` |
+| `--stream-receive-window <BYTES>` | Largest per-stream receive window; caps one stream at about window / RTT | `67108864` |
 | `--receive-window <BYTES>` | Receive window for the whole connection | *(unlimited)* |
-| `--send-window <BYTES>` | Max unacknowledged bytes buffered for sending | `20971520` |
+| `--send-window <BYTES>` | Max unacknowledged bytes buffered for sending | `67108864` |
 
 ### Logging
 
@@ -94,9 +94,9 @@ Options:
 | `--idle-timeout <MS>` | Idle timeout before closing connection | `30000` |
 | `--keep-alive <MS>` | Keep-alive interval | `8000` |
 | `--max-streams <NUM>` | Max simultaneous bidirectional streams | `100` |
-| `--stream-receive-window <BYTES>` | Per-stream receive window; caps one stream at about window / RTT | `8388608` |
+| `--stream-receive-window <BYTES>` | Largest per-stream receive window; caps one stream at about window / RTT | `67108864` |
 | `--receive-window <BYTES>` | Receive window for the whole connection | *(unlimited)* |
-| `--send-window <BYTES>` | Max unacknowledged bytes buffered for sending | `20971520` |
+| `--send-window <BYTES>` | Max unacknowledged bytes buffered for sending | `67108864` |
 
 ### Logging
 

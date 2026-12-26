@@ -22,6 +22,7 @@ use crate::proto::{
     cid_queue::CidQueue,
     coding::{BufExt, BufMutExt, UnexpectedEnd},
     config::{EndpointConfig, ServerConfig, TransportConfig},
+    connection::initial_stream_window,
     shared::ConnectionId,
 };
 
@@ -155,9 +156,11 @@ impl TransportParameters {
             initial_max_streams_bidi: config.max_concurrent_bidi_streams,
             initial_max_streams_uni: config.max_concurrent_uni_streams,
             initial_max_data: config.receive_window,
-            initial_max_stream_data_bidi_local: config.stream_receive_window,
-            initial_max_stream_data_bidi_remote: config.stream_receive_window,
-            initial_max_stream_data_uni: config.stream_receive_window,
+            initial_max_stream_data_bidi_local: initial_stream_window(config.stream_receive_window),
+            initial_max_stream_data_bidi_remote: initial_stream_window(
+                config.stream_receive_window,
+            ),
+            initial_max_stream_data_uni: initial_stream_window(config.stream_receive_window),
             max_udp_payload_size: endpoint_config.max_udp_payload_size,
             max_idle_timeout: config.max_idle_timeout.unwrap_or(VarInt(0)),
             disable_active_migration: server_config.is_some_and(|c| !c.migration),

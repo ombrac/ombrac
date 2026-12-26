@@ -74,6 +74,7 @@ pub use stats::{ConnectionStats, FrameStats, PathStats, UdpStats};
 
 mod streams;
 use streams::StreamsState;
+pub(crate) use streams::initial_stream_window;
 pub use streams::{
     Chunks, ClosedStream, FinishError, ReadError, ReadableError, RecvStream, SendStream,
     ShouldTransmit, StreamEvent, Streams, WriteError, Written,
@@ -2755,7 +2756,11 @@ impl Connection {
                     self.read_crypto(SpaceId::Data, &frame, payload_len)?;
                 }
                 Frame::Stream(frame) => {
-                    if self.streams.received(frame, payload_len)?.should_transmit() {
+                    if self
+                        .streams
+                        .received(now, self.path.rtt.get(), frame, payload_len)?
+                        .should_transmit()
+                    {
                         self.spaces[SpaceId::Data].pending.max_data = true;
                     }
                 }

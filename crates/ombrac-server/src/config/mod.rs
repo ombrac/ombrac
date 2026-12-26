@@ -47,7 +47,8 @@ pub struct TransportConfig {
     pub max_streams: Option<u64>,
 
     /// Maximum bytes (per stream) the peer may send before the application reads them.
-    /// Caps single-stream throughput at roughly `window / RTT` [default: 8388608]
+    /// Streams only get as much as they need. Caps single-stream throughput at
+    /// roughly `window / RTT` [default: 67108864]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_receive_window: Option<u64>,
 
@@ -55,7 +56,7 @@ pub struct TransportConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receive_window: Option<u64>,
 
-    /// Maximum unacknowledged bytes (whole connection) to buffer for sending [default: 20971520]
+    /// Maximum unacknowledged bytes (whole connection) to buffer for sending [default: 67108864]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub send_window: Option<u64>,
 
@@ -596,8 +597,8 @@ mod tests {
         assert_eq!(cfg.idle_timeout(), 30000);
         assert_eq!(cfg.keep_alive(), 8000);
         assert_eq!(cfg.max_streams(), 1000);
-        assert_eq!(cfg.stream_receive_window(), 8 * 1024 * 1024);
-        assert_eq!(cfg.send_window(), 20 * 1024 * 1024);
+        assert_eq!(cfg.stream_receive_window(), 64 * 1024 * 1024);
+        assert_eq!(cfg.send_window(), 64 * 1024 * 1024);
         assert_eq!(cfg.alpn_protocols(), vec![b"h3".to_vec()]);
     }
 

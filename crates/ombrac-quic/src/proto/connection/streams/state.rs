@@ -2,6 +2,7 @@ use std::{
     collections::{VecDeque, hash_map},
     convert::TryFrom,
     mem,
+    time::{Duration, Instant},
 };
 
 use bytes::BufMut;
@@ -127,8 +128,14 @@ pub struct StreamsState {
     ///
     /// Note this may be less than `buffered_data` if the user has set a new value.
     pub(super) send_window: u64,
-    /// Configured upper bound for how much unacked data the peer can send us per stream
-    pub(super) stream_receive_window: u64,
+    /// Written data that has not been sent yet, across all streams
+    pub(super) unsent_data: u64,
+    /// Receive window that every stream starts with
+    pub(super) initial_stream_window: u64,
+    /// Configured upper bound for the receive window of a stream
+    max_stream_window: u64,
+    /// Largest receive window that a stream needed so far
+    pub(super) stream_window: u64,
 
     // Pertinent state from the TransportParameters supplied by the peer
     initial_max_stream_data_uni: VarInt,
@@ -180,7 +187,10 @@ impl StreamsState {
             data_recvd: 0,
             buffered_data: 0,
             send_window,
-            stream_receive_window: stream_receive_window.into(),
+            unsent_data: 0,
+            initial_stream_window: initial_stream_window(stream_receive_window).into(),
+            max_stream_window: stream_receive_window.into(),
+            stream_window: 0,
             initial_max_stream_data_uni: 0u32.into(),
             initial_max_stream_data_bidi_local: 0u32.into(),
             initial_max_stream_data_bidi_remote: 0u32.into(),
@@ -250,6 +260,7 @@ impl StreamsState {
         self.send_streams = 0;
         self.data_sent = 0;
         self.buffered_data = 0;
+        self.unsent_data = 0;
         self.connection_blocked.clear();
         self.data_blocked_limit = None;
     }
@@ -259,6 +270,8 @@ impl StreamsState {
     /// If successful, returns whether a `MAX_DATA` frame needs to be transmitted
     pub(crate) fn received(
         &mut self,
+        now: Instant,
+        rtt: Duration,
         frame: frame::Stream,
         payload_len: usize,
     ) -> Result<ShouldTransmit, TransportError> {
@@ -270,7 +283,7 @@ impl StreamsState {
         let rs = match self
             .recv
             .get_mut(&id)
-            .map(get_or_insert_recv(self.stream_receive_window))
+            .map(get_or_insert_recv(self.initial_stream_window))
         {
             Some(rs) => rs,
             None => {
@@ -289,6 +302,11 @@ impl StreamsState {
         self.data_recvd = self.data_recvd.saturating_add(new_bytes);
 
         if !rs.stopped {
+            if let Some(window) =
+                rs.grow_window(now, rtt, self.stream_window, self.max_stream_window)
+            {
+                self.stream_window = self.stream_window.max(window);
+            }
             self.on_stream_frame(true, id);
             return Ok(ShouldTransmit(false));
         }
@@ -323,7 +341,7 @@ impl StreamsState {
         let rs = match self
             .recv
             .get_mut(&id)
-            .map(get_or_insert_recv(self.stream_receive_window))
+            .map(get_or_insert_recv(self.initial_stream_window))
         {
             Some(stream) => stream,
             None => {
@@ -529,7 +547,7 @@ impl StreamsState {
             }
             retransmits.get_or_create().max_stream_data.insert(id);
 
-            let (max, _) = rs.max_stream_data(self.stream_receive_window);
+            let (max, _) = rs.max_stream_data();
             rs.record_sent_max_stream_data(max);
 
             trace!(stream = %id, max = max, "MAX_STREAM_DATA");
@@ -634,7 +652,9 @@ impl StreamsState {
             // Now that we know the `StreamId`, we can better account for how many bytes
             // are required to encode it.
             let max_buf_size = max_buf_size - buf.len() - 1 - VarInt::size(id.into());
+            let unsent = stream.pending.unsent();
             let (offsets, encode_length) = stream.pending.poll_transmit(max_buf_size);
+            self.unsent_data -= unsent - stream.pending.unsent();
             let fin = offsets.end == stream.pending.offset()
                 && matches!(stream.state, SendState::DataSent { .. });
             if fin {
@@ -761,7 +781,9 @@ impl StreamsState {
                 if !stream.is_pending() {
                     self.pending.push_pending(id, stream.priority);
                 }
+                let unsent = stream.pending.unsent();
                 stream.pending.retransmit_all_for_0rtt();
+                self.unsent_data += stream.pending.unsent() - unsent;
             }
         }
     }
@@ -840,9 +862,22 @@ impl StreamsState {
 
     /// Returns the maximum amount of data this is allowed to be written on the connection
     pub(crate) fn write_limit(&self) -> u64 {
+        self.hard_write_limit()
+            .min(MAX_UNSENT.saturating_sub(self.unsent_data))
+    }
+
+    /// The part of [`Self::write_limit`] that holds for every stream
+    pub(super) fn hard_write_limit(&self) -> u64 {
         (self.max_data - self.data_sent)
             // `send_window` can be set after construction to something *less* than `buffered_data`
             .min(self.send_window.saturating_sub(self.buffered_data))
+    }
+
+    /// Whether to let streams write again that could not
+    ///
+    /// Waits until there is room for more than a few packets, as it wakes the application.
+    fn can_unblock(&self) -> bool {
+        self.write_limit() > 0 && self.unsent_data <= MAX_UNSENT / 2
     }
 
     /// Yield stream events
@@ -852,7 +887,7 @@ impl StreamsState {
             return Some(StreamEvent::Opened { dir });
         }
 
-        if self.write_limit() > 0 {
+        if self.can_unblock() {
             while let Some(id) = self.connection_blocked.pop() {
                 let stream = match self.send.get_mut(&id).and_then(|s| s.as_mut()) {
                     None => continue,
@@ -1014,7 +1049,7 @@ impl StreamsState {
     }
 
     pub(super) fn stream_recv_freed(&mut self, id: StreamId, recv: StreamRecv) {
-        self.free_recv.push(recv.free(self.stream_receive_window));
+        self.free_recv.push(recv.free(self.initial_stream_window));
         self.stream_freed(id, StreamHalf::Recv);
     }
 
@@ -1028,6 +1063,25 @@ impl StreamsState {
             Dir::Bi => self.initial_max_stream_data_bidi_remote,
         }
     }
+}
+
+/// Most data that may be written before it is sent, across all streams
+///
+/// Enough to keep sending until the application has written more. Whatever is written beyond that
+/// only takes memory.
+const MAX_UNSENT: u64 = 1024 * 1024;
+
+/// Unsent data that every stream may have, even when others used up [`MAX_UNSENT`]
+///
+/// A stream with little to send would otherwise wait for those with a lot.
+pub(super) const MIN_STREAM_UNSENT: u64 = 32 * 1024;
+
+/// Receive window that streams start with. Those that turn out to need more get it.
+const INITIAL_STREAM_WINDOW: VarInt = VarInt::from_u32(1024 * 1024);
+
+/// The window to announce for new streams, given the largest one that a stream may get
+pub(crate) fn initial_stream_window(limit: VarInt) -> VarInt {
+    limit.min(INITIAL_STREAM_WINDOW)
 }
 
 #[inline]
@@ -1206,6 +1260,108 @@ mod tests {
         assert_eq!(server.write_limit(), 24);
     }
 
+    fn open(state: &mut StreamsState, dir: Dir) -> StreamId {
+        Streams {
+            state,
+            conn_state: &ConnState::Established,
+        }
+        .open(dir)
+        .unwrap()
+    }
+
+    fn write(
+        state: &mut StreamsState,
+        pending: &mut Retransmits,
+        id: StreamId,
+        len: usize,
+    ) -> Result<usize, WriteError> {
+        SendStream {
+            id,
+            state,
+            pending,
+            conn_state: &ConnState::Established,
+        }
+        .write(&vec![0; len])
+    }
+
+    #[test]
+    fn unsent_data_is_limited() {
+        const MANY: usize = 10 * MAX_UNSENT as usize;
+        let mut client = make(Side::Client);
+        client.send_window = MANY as u64;
+        client.set_params(&TransportParameters {
+            initial_max_streams_uni: 3u32.into(),
+            initial_max_data: VarInt::MAX,
+            initial_max_stream_data_uni: VarInt::MAX,
+            ..TransportParameters::default()
+        });
+        let mut pending = Retransmits::default();
+        let large = open(&mut client, Dir::Uni);
+        let small = open(&mut client, Dir::Uni);
+
+        let written = write(&mut client, &mut pending, large, MANY);
+        assert_eq!(written, Ok(MAX_UNSENT as usize));
+        let written = write(&mut client, &mut pending, large, MANY);
+        assert_eq!(written, Err(WriteError::Blocked));
+        // The large stream does not keep another one from sending a little
+        let written = write(&mut client, &mut pending, small, MANY);
+        assert_eq!(written, Ok(MIN_STREAM_UNSENT as usize));
+        let written = write(&mut client, &mut pending, small, 1);
+        assert_eq!(written, Err(WriteError::Blocked));
+
+        // Both can go on, but not before enough was sent
+        let mut unsent = MAX_UNSENT + MIN_STREAM_UNSENT;
+        while unsent > MAX_UNSENT / 2 {
+            assert_eq!(client.unsent_data, unsent);
+            assert_eq!(client.poll(), None);
+            let frames = client.write_stream_frames(&mut Vec::new(), 1200, true);
+            unsent -= frames
+                .iter()
+                .map(|meta| meta.offsets.end - meta.offsets.start)
+                .sum::<u64>();
+        }
+        let writable: Vec<_> = std::iter::from_fn(|| client.poll()).collect();
+        for id in [large, small] {
+            assert!(writable.contains(&StreamEvent::Writable { id }));
+        }
+
+        // What a reset stream had not sent is gone
+        for id in [large, small] {
+            SendStream {
+                id,
+                state: &mut client,
+                pending: &mut pending,
+                conn_state: &ConnState::Established,
+            }
+            .reset(0u32.into())
+            .unwrap();
+        }
+        assert_eq!(client.unsent_data, 0);
+        assert_eq!(client.buffered_data, 0);
+    }
+
+    #[test]
+    fn a_large_window_is_announced_with_the_first_data() {
+        let mut client = make(Side::Client);
+        client.set_params(&TransportParameters {
+            initial_max_streams_bidi: 2u32.into(),
+            initial_max_data: 1000u32.into(),
+            initial_max_stream_data_bidi_remote: 1000u32.into(),
+            ..TransportParameters::default()
+        });
+        let mut pending = Retransmits::default();
+        let id = open(&mut client, Dir::Bi);
+        write(&mut client, &mut pending, id, 1).unwrap();
+        assert!(pending.max_stream_data.is_empty());
+
+        client.stream_window = 5 * client.initial_stream_window;
+        let id = open(&mut client, Dir::Bi);
+        write(&mut client, &mut pending, id, 1).unwrap();
+        assert!(pending.max_stream_data.contains(&id));
+        let recv = client.recv[&id].as_ref().unwrap().as_open_recv().unwrap();
+        assert_eq!(recv.max_stream_data().0, client.stream_window);
+    }
+
     #[test]
     fn trivial_flow_control() {
         let mut client = StreamsState::new(
@@ -1222,6 +1378,8 @@ mod tests {
         assert_eq!(
             client
                 .received(
+                    Instant::now(),
+                    Duration::ZERO,
                     frame::Stream {
                         id,
                         offset: 0,
@@ -1263,6 +1421,8 @@ mod tests {
         assert_eq!(
             client
                 .received(
+                    Instant::now(),
+                    Duration::ZERO,
                     frame::Stream {
                         id,
                         offset: 0,
@@ -1326,6 +1486,8 @@ mod tests {
         assert_eq!(
             client
                 .received(
+                    Instant::now(),
+                    Duration::ZERO,
                     frame::Stream {
                         id,
                         offset: 4096,
@@ -1389,6 +1551,8 @@ mod tests {
         assert_eq!(
             client
                 .received(
+                    Instant::now(),
+                    Duration::ZERO,
                     frame::Stream {
                         id,
                         offset: 0,
@@ -1420,6 +1584,8 @@ mod tests {
         assert_eq!(
             client
                 .received(
+                    Instant::now(),
+                    Duration::ZERO,
                     frame::Stream {
                         id,
                         offset: 32,
@@ -1445,6 +1611,8 @@ mod tests {
             assert_eq!(
                 client
                     .received(
+                        Instant::now(),
+                        Duration::ZERO,
                         frame::Stream {
                             id,
                             offset: 0,
@@ -1841,6 +2009,8 @@ mod tests {
         // Server finishes stream
         let _ = client
             .received(
+                Instant::now(),
+                Duration::ZERO,
                 frame::Stream {
                     id,
                     offset: 0,
@@ -1896,6 +2066,8 @@ mod tests {
         // Open streams 0-127
         assert_eq!(
             client.received(
+                Instant::now(),
+                Duration::ZERO,
                 frame::Stream {
                     id: StreamId::new(Side::Server, Dir::Uni, 127),
                     offset: 0,
@@ -1910,6 +2082,8 @@ mod tests {
         assert_eq!(
             client
                 .received(
+                    Instant::now(),
+                    Duration::ZERO,
                     frame::Stream {
                         id: StreamId::new(Side::Server, Dir::Uni, 128),
                         offset: 0,
@@ -1935,6 +2109,8 @@ mod tests {
         // Open stream 128
         assert_eq!(
             client.received(
+                Instant::now(),
+                Duration::ZERO,
                 frame::Stream {
                     id: StreamId::new(Side::Server, Dir::Uni, 128),
                     offset: 0,
@@ -1953,6 +2129,8 @@ mod tests {
         // Open streams 0-127
         assert_eq!(
             client.received(
+                Instant::now(),
+                Duration::ZERO,
                 frame::Stream {
                     id: StreamId::new(Side::Server, Dir::Uni, 127),
                     offset: 0,
@@ -1967,6 +2145,8 @@ mod tests {
         assert_eq!(
             client
                 .received(
+                    Instant::now(),
+                    Duration::ZERO,
                     frame::Stream {
                         id: StreamId::new(Side::Server, Dir::Uni, 128),
                         offset: 0,
@@ -1986,6 +2166,8 @@ mod tests {
         // Open stream 128
         assert_eq!(
             client.received(
+                Instant::now(),
+                Duration::ZERO,
                 frame::Stream {
                     id: StreamId::new(Side::Server, Dir::Uni, 128),
                     offset: 0,
@@ -2004,6 +2186,8 @@ mod tests {
         // Open streams 0-127
         assert_eq!(
             client.received(
+                Instant::now(),
+                Duration::ZERO,
                 frame::Stream {
                     id: StreamId::new(Side::Server, Dir::Uni, 127),
                     offset: 0,
@@ -2031,6 +2215,8 @@ mod tests {
         assert_eq!(
             client
                 .received(
+                    Instant::now(),
+                    Duration::ZERO,
                     frame::Stream {
                         id: StreamId::new(Side::Server, Dir::Uni, 128),
                         offset: 0,
@@ -2064,6 +2250,8 @@ mod tests {
         // Open stream 128
         assert_eq!(
             client.received(
+                Instant::now(),
+                Duration::ZERO,
                 frame::Stream {
                     id: StreamId::new(Side::Server, Dir::Uni, 128),
                     offset: 0,
@@ -2157,6 +2345,8 @@ mod tests {
     #[test]
     fn expand_send_window() {
         let mut server = make(Side::Server);
+        // Small enough that the limit for unsent data does not matter
+        server.set_send_window(MAX_UNSENT / 4);
 
         let initial_send_window = server.send_window;
         let larger_send_window = initial_send_window * 2;
@@ -2232,6 +2422,8 @@ mod tests {
     #[test]
     fn shrink_send_window() {
         let mut server = make(Side::Server);
+        // Small enough that the limit for unsent data does not matter
+        server.set_send_window(MAX_UNSENT / 4);
 
         let initial_send_window = server.send_window;
         let smaller_send_window = server.send_window / 2;

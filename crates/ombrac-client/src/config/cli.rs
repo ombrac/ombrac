@@ -196,7 +196,8 @@ pub struct CliTransportConfig {
     pub max_streams: Option<u64>,
 
     /// Maximum bytes (per stream) the peer may send before the application reads them.
-    /// Caps single-stream throughput at roughly `window / RTT` [default: 8388608]
+    /// Streams only get as much as they need. Caps single-stream throughput at
+    /// roughly `window / RTT` [default: 67108864]
     #[clap(long, help_heading = "Transport", value_name = "BYTES")]
     pub stream_receive_window: Option<u64>,
 
@@ -204,7 +205,7 @@ pub struct CliTransportConfig {
     #[clap(long, help_heading = "Transport", value_name = "BYTES")]
     pub receive_window: Option<u64>,
 
-    /// Maximum unacknowledged bytes (whole connection) to buffer for sending [default: 20971520]
+    /// Maximum unacknowledged bytes (whole connection) to buffer for sending [default: 67108864]
     #[clap(long, help_heading = "Transport", value_name = "BYTES")]
     pub send_window: Option<u64>,
 }

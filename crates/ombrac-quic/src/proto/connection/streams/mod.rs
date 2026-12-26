@@ -10,7 +10,7 @@ use tracing::trace;
 use super::spaces::{Retransmits, ThinRetransmits};
 use crate::proto::{
     Dir, StreamId, VarInt,
-    connection::streams::state::{get_or_insert_recv, get_or_insert_send},
+    connection::streams::state::{MIN_STREAM_UNSENT, get_or_insert_recv, get_or_insert_send},
     frame,
 };
 
@@ -26,6 +26,7 @@ pub use send::{FinishError, WriteError, Written};
 mod state;
 #[allow(unreachable_pub)] // fuzzing only
 pub use state::StreamsState;
+pub(crate) use state::initial_stream_window;
 
 /// Access to streams
 pub struct Streams<'a> {
@@ -119,7 +120,7 @@ impl RecvStream<'_> {
             hash_map::Entry::Occupied(s) => s,
             hash_map::Entry::Vacant(_) => return Err(ClosedStream { _private: () }),
         };
-        let stream = get_or_insert_recv(self.state.stream_receive_window)(entry.get_mut());
+        let stream = get_or_insert_recv(self.state.initial_stream_window)(entry.get_mut());
 
         let (read_credits, stop_sending) = stream.stop()?;
         if stop_sending.should_transmit() {
@@ -207,6 +208,7 @@ impl<'a> SendStream<'a> {
         }
 
         let limit = self.state.write_limit();
+        let hard_limit = self.state.hard_write_limit();
 
         let max_send_data = self.state.max_send_data(self.id);
 
@@ -217,6 +219,8 @@ impl<'a> SendStream<'a> {
             .map(get_or_insert_send(max_send_data))
             .ok_or(WriteError::ClosedStream)?;
 
+        let reserved = MIN_STREAM_UNSENT.saturating_sub(stream.pending.unsent());
+        let limit = limit.max(reserved.min(hard_limit));
         if limit == 0 {
             trace!(
                 stream = %self.id, max_data = self.state.max_data, data_sent = self.state.data_sent,
@@ -237,6 +241,7 @@ impl<'a> SendStream<'a> {
         }
 
         let was_pending = stream.is_pending();
+        let is_first = stream.offset() == 0;
         let written = match stream.write(source, limit) {
             Ok(written) => written,
             Err(WriteError::Blocked) => {
@@ -250,11 +255,31 @@ impl<'a> SendStream<'a> {
         };
         self.state.data_sent += written.bytes as u64;
         self.state.buffered_data += written.bytes as u64;
+        self.state.unsent_data += written.bytes as u64;
         trace!(stream = %self.id, "wrote {} bytes", written.bytes);
         if !was_pending {
             self.state.pending.push_pending(self.id, stream.priority);
         }
+        if is_first {
+            self.announce_window();
+        }
         Ok(written)
+    }
+
+    /// Tell the peer along with the first data if the answer may be larger than the initial window
+    fn announce_window(&mut self) {
+        let window = self.state.stream_window;
+        if window <= self.state.initial_stream_window
+            || self.id.dir() != Dir::Bi
+            || self.id.initiator() != self.state.side
+        {
+            return;
+        }
+        if let Some(recv) = self.state.recv.get_mut(&self.id) {
+            let recv = get_or_insert_recv(self.state.initial_stream_window)(recv);
+            recv.window = recv.window.max(window);
+            self.pending.max_stream_data.insert(self.id);
+        }
     }
 
     /// Check if this stream was stopped, get the reason if it was
@@ -311,6 +336,7 @@ impl<'a> SendStream<'a> {
         // send. We leave flow control alone because the peer's responsible for issuing additional
         // credit based on the final offset communicated in the RESET_STREAM frame we send.
         self.state.buffered_data -= stream.pending.buffered();
+        self.state.unsent_data -= stream.pending.unsent();
         stream.reset();
         self.pending.reset_stream.push((self.id, error_code));
 
