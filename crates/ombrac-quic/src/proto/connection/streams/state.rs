@@ -1243,7 +1243,7 @@ mod tests {
             pending: &mut pending,
         };
 
-        let mut chunks = recv.read(true).unwrap();
+        let mut chunks = recv.read().unwrap();
         assert_eq!(
             chunks.next(MESSAGE_SIZE).unwrap().unwrap().bytes.len(),
             MESSAGE_SIZE
@@ -1284,7 +1284,7 @@ mod tests {
             pending: &mut pending,
         };
 
-        let mut chunks = recv.read(true).unwrap();
+        let mut chunks = recv.read().unwrap();
         chunks.next(1024).unwrap();
         let _ = chunks.finalize();
         assert_eq!(client.local_max_data - initial_max, 1024);
@@ -1308,7 +1308,7 @@ mod tests {
             state: &mut client,
             pending: &mut pending,
         };
-        let mut chunks = recv.read(true).unwrap();
+        let mut chunks = recv.read().unwrap();
         assert_eq!(
             chunks.next(1024).unwrap_err(),
             crate::proto::ReadError::Reset(0u32.into())
@@ -1414,8 +1414,7 @@ mod tests {
         assert!(!recv.pending.max_data);
 
         assert!(recv.stop(0u32.into()).is_err());
-        assert_eq!(recv.read(true).err(), Some(ReadableError::ClosedStream));
-        assert_eq!(recv.read(false).err(), Some(ReadableError::ClosedStream));
+        assert_eq!(recv.read().err(), Some(ReadableError::ClosedStream));
 
         assert_eq!(client.local_max_data - initial_max, 32);
         assert_eq!(

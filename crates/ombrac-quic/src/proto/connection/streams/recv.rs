@@ -6,7 +6,7 @@ use tracing::debug;
 
 use super::state::get_or_insert_recv;
 use super::{ClosedStream, Retransmits, ShouldTransmit, StreamId, StreamsState};
-use crate::proto::connection::assembler::{Assembler, Chunk, IllegalOrderedRead};
+use crate::proto::connection::assembler::{Assembler, Chunk};
 use crate::proto::connection::streams::state::StreamRecv;
 use crate::proto::{TransportError, VarInt, frame};
 
@@ -246,7 +246,6 @@ impl Recv {
 /// another read from the stream is done.
 pub struct Chunks<'a> {
     id: StreamId,
-    ordered: bool,
     streams: &'a mut StreamsState,
     pending: &'a mut Retransmits,
     state: ChunksState,
@@ -256,7 +255,6 @@ pub struct Chunks<'a> {
 impl<'a> Chunks<'a> {
     pub(super) fn new(
         id: StreamId,
-        ordered: bool,
         streams: &'a mut StreamsState,
         pending: &'a mut Retransmits,
     ) -> Result<Self, ReadableError> {
@@ -265,16 +263,14 @@ impl<'a> Chunks<'a> {
             Entry::Vacant(_) => return Err(ReadableError::ClosedStream),
         };
 
-        let mut recv =
-            match get_or_insert_recv(streams.stream_receive_window)(entry.get_mut()).stopped {
-                true => return Err(ReadableError::ClosedStream),
-                false => entry.remove().unwrap().into_inner(), // this can't fail due to the previous get_or_insert_with
-            };
+        let recv = match get_or_insert_recv(streams.stream_receive_window)(entry.get_mut()).stopped
+        {
+            true => return Err(ReadableError::ClosedStream),
+            false => entry.remove().unwrap().into_inner(), // this can't fail due to the previous get_or_insert_with
+        };
 
-        recv.assembler.ensure_ordering(ordered)?;
         Ok(Self {
             id,
-            ordered,
             streams,
             pending,
             state: ChunksState::Readable(recv),
@@ -297,7 +293,7 @@ impl<'a> Chunks<'a> {
             ChunksState::Finalized => panic!("must not call next() after finalize()"),
         };
 
-        if let Some(chunk) = rs.assembler.read(max_length, self.ordered) {
+        if let Some(chunk) = rs.assembler.read(max_length) {
             self.read += chunk.bytes.len() as u64;
             return Ok(Some(chunk));
         }
@@ -416,18 +412,6 @@ pub enum ReadableError {
     /// The stream has not been opened or was already stopped, finished, or reset
     #[error("closed stream")]
     ClosedStream,
-    /// Attempted an ordered read following an unordered read
-    ///
-    /// Performing an unordered read allows discontinuities to arise in the receive buffer of a
-    /// stream which cannot be recovered, making further ordered reads impossible.
-    #[error("ordered read after unordered read")]
-    IllegalOrderedRead,
-}
-
-impl From<IllegalOrderedRead> for ReadableError {
-    fn from(_: IllegalOrderedRead) -> Self {
-        Self::IllegalOrderedRead
-    }
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
