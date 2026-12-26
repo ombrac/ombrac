@@ -22,7 +22,7 @@ sudo python3 benches/tunnel/run.py run
 
 # A quick look
 sudo python3 benches/tunnel/run.py run --scenarios ocean --cases down-1 \
-    --subjects direct,ombrac,ombrac-8m --repeats 3 --secs 10
+    --subjects direct,ombrac,hysteria2 --repeats 3 --secs 10
 
 python3 benches/tunnel/run.py report
 ```
@@ -46,9 +46,9 @@ Packets queue for at most 100 ms and are dropped after that. Jitter never reorde
 | Name | What it is |
 |---|---|
 | `direct` | Plain TCP or UDP without a tunnel |
-| `quinn` | Bare QUIC streams, BBR, 8 MiB stream window. The gap to `ombrac-8m` is the cost of ombrac itself |
+| `quinn` | Bare QUIC streams, BBR, the default windows of ombrac. The gap to `ombrac` is the cost of ombrac itself |
 | `ombrac` | Default settings |
-| `ombrac-8m` | 8 MiB stream window |
+| `ombrac-base` | Older ombrac binaries that you put in `target/base`, to compare before and after a change. Runs only when named in `--subjects` |
 | `hysteria2` | Hysteria 2 without a bandwidth setting, so it uses BBR and not Brutal |
 | `tuic`, `tuic-bbr` | TUIC as implemented by sing-box, with its default Cubic and with BBR |
 | `shadowsocks` | shadowsocks-rust, `2022-blake3-aes-128-gcm`, over TCP with the kernel's congestion control |
@@ -60,5 +60,5 @@ The other tunnels are downloaded as pinned releases and checked against a SHA-25
 - Throughput is counted where the data arrives, after the warm-up.
 - Compare numbers from the same machine only, and check that `direct` is well above the tunnels.
 - On a machine with 8 or more cores, use `--cpus-client`, `--cpus-server` and `--cpus-tools` to keep the processes apart. With fewer cores they compete for CPU, which holds back every tunnel, most of all in `lan`.
-- `kernel_drops` in the results file counts packets lost inside the hosts instead of on the link. `tx_queue` should be 0. A high `udp_receive_buffer` means that the receiver could not keep up.
+- `kernel_drops` in the results file counts packets lost inside the hosts instead of on the link. `tx_queue` should be 0. A high `udp_receive_buffer` means that the receiver could not keep up, or that `net.core.rmem_max` is too low for the buffer it asked for.
 - shadowsocks has no TLS handshake and runs over TCP, so its setup time is not directly comparable.

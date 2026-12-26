@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
-use ombrac_transport::quic::Congestion;
+use ombrac_transport::quic::{
+    Congestion, DEFAULT_SEND_WINDOW, DEFAULT_STREAM_RECEIVE_WINDOW,
+};
 
 pub mod cli;
 pub mod json;
@@ -47,7 +49,7 @@ pub struct TransportConfig {
     pub max_streams: Option<u64>,
 
     /// Maximum bytes (per stream) the peer may send before the application reads them.
-    /// Caps single-stream throughput at roughly `window / RTT` [default: 1250000]
+    /// Caps single-stream throughput at roughly `window / RTT` [default: 8388608]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_receive_window: Option<u64>,
 
@@ -55,7 +57,7 @@ pub struct TransportConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receive_window: Option<u64>,
 
-    /// Maximum unacknowledged bytes (whole connection) to buffer for sending [default: 10000000]
+    /// Maximum unacknowledged bytes (whole connection) to buffer for sending [default: 20971520]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub send_window: Option<u64>,
 }
@@ -97,6 +99,17 @@ impl TransportConfig {
     pub fn max_streams(&self) -> u64 {
         self.max_streams.unwrap_or(1000)
     }
+
+    /// Get stream receive window with default (in bytes)
+    pub fn stream_receive_window(&self) -> u64 {
+        self.stream_receive_window
+            .unwrap_or(DEFAULT_STREAM_RECEIVE_WINDOW)
+    }
+
+    /// Get send window with default (in bytes)
+    pub fn send_window(&self) -> u64 {
+        self.send_window.unwrap_or(DEFAULT_SEND_WINDOW)
+    }
 }
 
 impl Default for TransportConfig {
@@ -113,9 +126,9 @@ impl Default for TransportConfig {
             idle_timeout: Some(30000),
             keep_alive: Some(8000),
             max_streams: Some(1000),
-            stream_receive_window: None,
+            stream_receive_window: Some(DEFAULT_STREAM_RECEIVE_WINDOW),
             receive_window: None,
-            send_window: None,
+            send_window: Some(DEFAULT_SEND_WINDOW),
         }
     }
 }
@@ -570,6 +583,8 @@ mod tests {
         assert_eq!(cfg.idle_timeout(), 30000);
         assert_eq!(cfg.keep_alive(), 8000);
         assert_eq!(cfg.max_streams(), 1000);
+        assert_eq!(cfg.stream_receive_window(), 8 * 1024 * 1024);
+        assert_eq!(cfg.send_window(), 20 * 1024 * 1024);
         assert_eq!(cfg.alpn_protocols(), vec![b"h3".to_vec()]);
     }
 

@@ -23,6 +23,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 BIN = ROOT / "target/release"
+BASE = ROOT / "target/base"
 WORK = ROOT / "target/tunnel-bench"
 TOOLS = WORK / "tools"
 
@@ -73,17 +74,14 @@ def direct():
     return None, None, []
 
 
-def bare_quic(window):
-    args = ["--stream-receive-window", window, "--send-window", 8 * window]
+def bare_quic(window, send_window):
+    args = ["--stream-receive-window", window, "--send-window", send_window]
     route = ["--quic", f"{SERVER_IP}:9443", "--ca", WORK / "ca.pem", *args]
     return None, None, route
 
 
-def ombrac(window=None, binaries=BIN):
-    extra = []
-    if window:
-        extra = ["--stream-receive-window", window, "--send-window", 8 * window]
-    common = ["--secret", "bench", "--log-level", "WARN", *extra]
+def ombrac(binaries=BIN):
+    common = ["--secret", "bench", "--log-level", "WARN"]
     server = [binaries / "ombrac-server", *common, "--listen", TUNNEL]
     server += ["--tls-cert", WORK / "cert.pem", "--tls-key", WORK / "key.pem"]
     client = [binaries / "ombrac-client", *common, "--server", TUNNEL, "--socks", SOCKS]
@@ -171,9 +169,9 @@ def shadowsocks():
 
 SUBJECTS = {
     "direct": direct,
-    "quinn": lambda: bare_quic(8 * MIB),
+    "quinn": lambda: bare_quic(8 * MIB, 20 * MIB),
     "ombrac": ombrac,
-    "ombrac-8m": lambda: ombrac(8 * MIB),
+    "ombrac-base": lambda: ombrac(BASE),
     "hysteria2": hysteria,
     "tuic": lambda: tuic("cubic"),
     "tuic-bbr": lambda: tuic("bbr"),
@@ -416,9 +414,12 @@ def command_run(opts):
     for tool in ("ip", "openssl", *(["taskset"] if opts.cpus_tools else [])):
         if not shutil.which(tool):
             sys.exit(f"{tool} is not installed")
-    for name in ("tunnel-bench", "ombrac-client", "ombrac-server"):
-        if not (BIN / name).exists():
-            sys.exit(f"{BIN / name} is missing, build it first (see benches/README.md)")
+    needed = [BIN / name for name in ("tunnel-bench", "ombrac-client", "ombrac-server")]
+    if "ombrac-base" in opts.subjects:
+        needed += [BASE / name for name in ("ombrac-client", "ombrac-server")]
+    for path in needed:
+        if not path.exists():
+            sys.exit(f"{path} is missing, build it first (see benches/README.md)")
     WORK.mkdir(parents=True, exist_ok=True)
     make_certificates()
     if {"hysteria2", "tuic", "tuic-bbr", "shadowsocks"} & set(opts.subjects):
@@ -555,7 +556,9 @@ def main():
 
     run = commands.add_parser("run", help="run benchmarks and append the results to a file")
     run.add_argument("--scenarios", type=names(SCENARIOS), default=list(SCENARIOS))
-    run.add_argument("--subjects", type=names(SUBJECTS), default=list(SUBJECTS))
+    run.add_argument("--subjects", type=names(SUBJECTS),
+                     default=[s for s in SUBJECTS if s != "ombrac-base"],
+                     help="ombrac-base runs older binaries from target/base")
     run.add_argument("--cases", type=names(CASES), default=list(CASES))
     run.add_argument("--repeats", type=int, default=5)
     run.add_argument("--first-repeat", type=int, default=1, help="number of the first repeat")

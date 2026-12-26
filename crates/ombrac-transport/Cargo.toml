@@ -25,7 +25,8 @@ quic = [
     "rustls-pemfile", 
     "aws-lc-rs", 
     "webpki-roots", 
-    "rcgen"
+    "rcgen",
+    "socket2"
 ]
 
 [dependencies]
@@ -45,6 +46,7 @@ aws-lc-rs = { workspace = true, features = ["bindgen"], optional = true }
 webpki-roots = { workspace = true, optional = true }
 rustls-pemfile = { workspace = true, features = ["std"], optional = true }
 rcgen = { workspace = true, features = ["crypto", "aws_lc_rs"], optional = true }
+socket2 = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 
 

@@ -4,12 +4,14 @@ pub mod client;
 pub mod error;
 pub mod server;
 
+use std::net::UdpSocket;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use std::{fs, io};
 
+use ombrac_macros::info;
 use quinn::{IdleTimeout, VarInt};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
@@ -110,6 +112,45 @@ impl TransportConfig {
     pub fn send_window(&mut self, value: u64) -> Result<&mut Self> {
         self.0.send_window(window(value)?.into_inner());
         Ok(self)
+    }
+}
+
+/// Default stream receive window, in bytes. One stream reaches about
+/// `window / RTT`, so 8 MiB allows 440 Mbps at 150 ms.
+#[cfg(not(target_os = "ios"))]
+pub const DEFAULT_STREAM_RECEIVE_WINDOW: u64 = 8 * 1024 * 1024;
+/// Default send window of a connection, in bytes. Larger values were not
+/// faster at 1 Gbps and 150 ms, but took several times the memory.
+#[cfg(not(target_os = "ios"))]
+pub const DEFAULT_SEND_WINDOW: u64 = 20 * 1024 * 1024;
+
+// iOS ends a network extension that uses more than about 50 MB, which a few
+// full 8 MiB windows would exceed. Stay with the defaults of quinn there.
+#[cfg(target_os = "ios")]
+pub const DEFAULT_STREAM_RECEIVE_WINDOW: u64 = 1_250_000;
+#[cfg(target_os = "ios")]
+pub const DEFAULT_SEND_WINDOW: u64 = 10_000_000;
+
+/// Kernel buffer for received UDP packets. The usual system default of about
+/// 200 KB overflows within milliseconds at high speed, and QUIC then has to
+/// send the lost packets again.
+const UDP_RECEIVE_BUFFER: usize = 4 * 1024 * 1024;
+
+/// Best effort: the system may allow less, which only costs throughput.
+fn enlarge_receive_buffer(socket: &UdpSocket) {
+    let socket = socket2::SockRef::from(socket);
+    let current = || socket.recv_buffer_size().unwrap_or(0);
+    if current() >= UDP_RECEIVE_BUFFER {
+        return;
+    }
+    let _ = socket.set_recv_buffer_size(UDP_RECEIVE_BUFFER);
+    let _actual = current();
+    if _actual < UDP_RECEIVE_BUFFER {
+        info!(
+            wanted = UDP_RECEIVE_BUFFER,
+            actual = _actual,
+            "the system limits the udp receive buffer, fast transfers may lose packets"
+        );
     }
 }
 
@@ -241,6 +282,21 @@ impl crate::Connection for quinn::Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receive_buffer_grows_and_never_shrinks() {
+        let size = |socket: &UdpSocket| socket2::SockRef::from(socket).recv_buffer_size().unwrap();
+
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let before = size(&socket);
+        enlarge_receive_buffer(&socket);
+        let enlarged = size(&socket);
+        assert!(enlarged >= before);
+
+        // Already large enough, or as large as the system allows.
+        enlarge_receive_buffer(&socket);
+        assert_eq!(size(&socket), enlarged);
+    }
 
     #[test]
     fn flow_control_windows_reject_unusable_values() {
