@@ -3358,9 +3358,11 @@ impl Connection {
 
         // STREAM
         if space_id == SpaceId::Data {
-            sent.stream_frames =
-                self.streams
-                    .write_stream_frames(buf, max_size, self.config.send_fairness);
+            let turn = match self.config.send_fairness {
+                true => self.path.stream_turn(),
+                false => u64::MAX,
+            };
+            sent.stream_frames = self.streams.write_stream_frames(buf, max_size, turn);
             self.stats.frame_tx.stream += sent.stream_frames.len() as u64;
         }
 

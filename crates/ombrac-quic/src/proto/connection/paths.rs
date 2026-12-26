@@ -158,6 +158,11 @@ impl PathData {
             .delay(rate, bytes_to_send, self.current_mtu(), now)
     }
 
+    /// Bytes that a stream may send before it is the turn of the next one
+    pub(super) fn stream_turn(&self) -> u64 {
+        (pacing_rate(&*self.congestion, self.rtt.get()) * STREAM_TURN.as_secs_f64()) as u64
+    }
+
     /// Indicates whether we're a server that hasn't validated the peer's address and hasn't
     /// received enough data from the peer to permit sending `bytes_to_send` additional bytes
     pub(super) fn anti_amplification_blocked(&self, bytes_to_send: u64) -> bool {
@@ -365,6 +370,13 @@ impl InFlight {
         self.ack_eliciting -= u64::from(packet.ack_eliciting);
     }
 }
+
+/// Time for which a stream may use the path before it is the turn of the next one
+///
+/// If every packet belongs to another stream, the receiver has to wake a task and make a system call
+/// for each. On a fast path this costs more than everything else, while on a slow one a turn is just
+/// one packet. Short enough that a stream with little to send hardly notices.
+const STREAM_TURN: Duration = Duration::from_micros(50);
 
 /// Bytes per second to send at
 ///

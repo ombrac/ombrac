@@ -613,11 +613,15 @@ impl StreamsState {
         }
     }
 
+    /// Writes data of the streams into a packet
+    ///
+    /// A stream sends `turn` bytes before it is the turn of the next one, but at least what fits
+    /// into the packet.
     pub(crate) fn write_stream_frames(
         &mut self,
         buf: &mut Vec<u8>,
         max_buf_size: usize,
-        fair: bool,
+        turn: u64,
     ) -> StreamMetaVec {
         let mut stream_frames = StreamMetaVec::new();
         while buf.len() + frame::Stream::SIZE_BOUND < max_buf_size {
@@ -630,7 +634,7 @@ impl StreamsState {
 
             // Pop the stream of the highest priority that currently has pending data
             // If the stream still has some pending data left after writing, it will be reinserted, otherwise not
-            let Some(stream) = self.pending.pop() else {
+            let Some((stream, left)) = self.pending.pop(turn) else {
                 break;
             };
 
@@ -665,11 +669,10 @@ impl StreamsState {
                 // If the stream still has pending data, reinsert it, possibly with an updated priority value
                 // Fairness with other streams is achieved by implementing round-robin scheduling,
                 // so that the other streams will have a chance to write data
-                // before we touch this stream again.
-                if fair {
-                    self.pending.push_pending(id, stream.priority);
-                } else {
-                    self.pending.reinsert_pending(id, stream.priority);
+                // before it is the turn of this stream again.
+                match left.saturating_sub(offsets.end - offsets.start) {
+                    0 => self.pending.push_pending(id, stream.priority),
+                    left => self.pending.reinsert_pending(id, stream.priority, left),
                 }
             }
 
@@ -1314,7 +1317,7 @@ mod tests {
         while unsent > MAX_UNSENT / 2 {
             assert_eq!(client.unsent_data, unsent);
             assert_eq!(client.poll(), None);
-            let frames = client.write_stream_frames(&mut Vec::new(), 1200, true);
+            let frames = client.write_stream_frames(&mut Vec::new(), 1200, 0);
             unsent -= frames
                 .iter()
                 .map(|meta| meta.offsets.end - meta.offsets.start)
@@ -1767,7 +1770,7 @@ mod tests {
         high.write(b"high").unwrap();
 
         let mut buf = Vec::with_capacity(40);
-        let meta = server.write_stream_frames(&mut buf, 40, true);
+        let meta = server.write_stream_frames(&mut buf, 40, 0);
         assert_eq!(meta[0].id, id_high);
         assert_eq!(meta[1].id, id_mid);
         assert_eq!(meta[2].id, id_low);
@@ -1826,7 +1829,7 @@ mod tests {
         high.set_priority(-1).unwrap();
 
         let mut buf = Vec::with_capacity(1000);
-        let meta = server.write_stream_frames(&mut buf, 40, true);
+        let meta = server.write_stream_frames(&mut buf, 40, 0);
         assert_eq!(meta.len(), 1);
         assert_eq!(meta[0].id, id_high);
 
@@ -1834,7 +1837,7 @@ mod tests {
         assert_eq!(server.pending.len(), 2);
 
         // Send the remaining data. The initial mid priority one should go first now
-        let meta = server.write_stream_frames(&mut buf, 1000, true);
+        let meta = server.write_stream_frames(&mut buf, 1000, 0);
         assert_eq!(meta.len(), 2);
         assert_eq!(meta[0].id, id_mid);
         assert_eq!(meta[1].id, id_high);
@@ -1845,7 +1848,7 @@ mod tests {
 
     #[test]
     fn same_stream_priority() {
-        for fair in [true, false] {
+        for turn in [0, 50, u64::MAX] {
             let mut server = make(Side::Server);
             server.set_params(&TransportParameters {
                 initial_max_streams_bidi: 3u32.into(),
@@ -1895,7 +1898,7 @@ mod tests {
             // loop until all the streams are written
             loop {
                 let buf_len = buf.len();
-                let meta = server.write_stream_frames(&mut buf, buf_len + 40, fair);
+                let meta = server.write_stream_frames(&mut buf, buf_len + 40, turn);
                 if meta.is_empty() {
                     break;
                 }
@@ -1906,21 +1909,15 @@ mod tests {
             assert_eq!(server.pending.len(), 0);
 
             let stream_ids = metas.iter().map(|m| m.id).collect::<Vec<_>>();
-            if fair {
-                // When fairness is enabled, if we run out of buffer space to write out a stream,
-                // the stream is re-queued after all the streams with the same priority.
-                assert_eq!(
-                    stream_ids,
-                    vec![id_a, id_b, id_c, id_a, id_b, id_c, id_a, id_b, id_c]
-                );
-            } else {
-                // When fairness is disabled the stream is re-queued before all the other streams
-                // with the same priority.
-                assert_eq!(
-                    stream_ids,
-                    vec![id_a, id_a, id_a, id_b, id_b, id_b, id_c, id_c, id_c]
-                );
-            }
+            let expected = match turn {
+                // The next stream gets its turn after every packet
+                0 => [id_a, id_b, id_c, id_a, id_b, id_c, id_a, id_b, id_c],
+                // Two packets are the least that make up a turn
+                50 => [id_a, id_a, id_b, id_b, id_c, id_c, id_a, id_b, id_c],
+                // A turn ends when there is nothing more to send
+                _ => [id_a, id_a, id_a, id_b, id_b, id_b, id_c, id_c, id_c],
+            };
+            assert_eq!(stream_ids, expected);
         }
     }
 
@@ -1966,7 +1963,7 @@ mod tests {
 
         // Write the first chunk of stream_a
         let buf_len = buf.len();
-        let meta = server.write_stream_frames(&mut buf, buf_len + 40, false);
+        let meta = server.write_stream_frames(&mut buf, buf_len + 40, u64::MAX);
         assert!(!meta.is_empty());
         metas.extend(meta);
 
@@ -1983,7 +1980,7 @@ mod tests {
         // loop until all the streams are written
         loop {
             let buf_len = buf.len();
-            let meta = server.write_stream_frames(&mut buf, buf_len + 40, false);
+            let meta = server.write_stream_frames(&mut buf, buf_len + 40, u64::MAX);
             if meta.is_empty() {
                 break;
             }

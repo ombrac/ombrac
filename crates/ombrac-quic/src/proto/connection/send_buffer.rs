@@ -216,6 +216,11 @@ impl SendBuffer {
     /// Queue a range of sent but unacknowledged data to be retransmitted
     pub(super) fn retransmit(&mut self, range: Range<u64>) {
         debug_assert!(range.end <= self.unsent, "unsent data can't be lost");
+        // `get` could not return it any more
+        debug_assert!(
+            self.acks.find(range.start).is_none(),
+            "acknowledged data can't be lost"
+        );
         self.retransmits.insert(range);
     }
 

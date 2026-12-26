@@ -379,9 +379,8 @@ impl<'a> SendStream<'a> {
 /// A queue of streams with pending outgoing data, sorted by priority
 struct PendingStreamsQueue {
     streams: BinaryHeap<PendingStream>,
-    /// The next stream to write out. This is `Some` when `TransportConfig::send_fairness(false)` and writing a stream is
-    /// interrupted while the stream still has some pending data. See `reinsert_pending()`.
-    next: Option<PendingStream>,
+    /// The stream whose turn is not over yet, and the bytes that it may still send in this turn. See `reinsert_pending()`.
+    next: Option<(PendingStream, u64)>,
     /// A monotonically decreasing counter, used to implement round-robin scheduling for streams of the same priority.
     /// Underflowing is not a practical concern, as it is initialized to u64::MAX and only decremented by 1 in `push_pending`
     recency: u64,
@@ -396,22 +395,22 @@ impl PendingStreamsQueue {
         }
     }
 
-    /// Reinsert a stream that was pending and still contains unsent data.
-    fn reinsert_pending(&mut self, id: StreamId, priority: i32) {
+    /// Reinsert a stream that still contains unsent data, and may send `left` more bytes before the others
+    fn reinsert_pending(&mut self, id: StreamId, priority: i32, left: u64) {
         assert!(self.next.is_none());
 
-        self.next = Some(PendingStream {
+        let stream = PendingStream {
             priority,
             recency: self.recency, // the value here doesn't really matter
             id,
-        });
+        };
+        self.next = Some((stream, left));
     }
 
     /// Push a pending stream ID with the given priority, queued after any already-queued streams for the priority
     fn push_pending(&mut self, id: StreamId, priority: i32) {
-        // Note that in the case where fairness is disabled, if we have a reinserted stream we don't
-        // bump it even if priority > next.priority. In order to minimize fragmentation we
-        // always try to complete a stream once part of it has been written.
+        // Note that if we have a reinserted stream we don't bump it even if priority > next.priority.
+        // In order to minimize fragmentation we always let a stream complete its turn.
 
         // As the recency counter is monotonically decreasing, we know that using its value to sort this stream will queue it
         // after all other queued streams of the same priority.
@@ -425,8 +424,11 @@ impl PendingStreamsQueue {
         });
     }
 
-    fn pop(&mut self) -> Option<PendingStream> {
-        self.next.take().or_else(|| self.streams.pop())
+    /// Returns the next stream, and the bytes it may send before the others. A new turn is `turn` bytes long.
+    fn pop(&mut self, turn: u64) -> Option<(PendingStream, u64)> {
+        self.next
+            .take()
+            .or_else(|| self.streams.pop().map(|stream| (stream, turn)))
     }
 
     fn clear(&mut self) {
@@ -435,7 +437,8 @@ impl PendingStreamsQueue {
     }
 
     fn iter(&self) -> impl Iterator<Item = &PendingStream> {
-        self.next.iter().chain(self.streams.iter())
+        let next = self.next.iter().map(|(stream, _)| stream);
+        next.chain(self.streams.iter())
     }
 
     #[cfg(test)]
