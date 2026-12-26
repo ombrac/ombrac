@@ -343,6 +343,11 @@ def network(scenario, seed, processes, cpus):
             # Without room here the kernel drops packets the emulator never sees.
             sh("ip", "-n", ns, "link", "set", dev, "txqueuelen", 10000, "up")
             sh("ip", "-n", ns, "link", "set", "lo", "up")
+        # The latency case opens thousands of connections per second in the lan
+        # scenario. Without this, direct TCP runs out of local ports.
+        sh("ip", "netns", "exec", CLIENT_NS, "sh", "-c",
+           "echo 1 > /proc/sys/net/ipv4/tcp_tw_reuse;"
+           "echo 1024 65535 > /proc/sys/net/ipv4/ip_local_port_range")
 
         def finish():
             if emulator is None:
@@ -591,11 +596,13 @@ def command_report(opts):
             ]
         elif case.startswith("latency"):
             print("| Subject | First byte p50 ms | First byte p99 ms "
-                  "| Round trip p50 ms | Round trip p99 ms | Failed probes | Runs |")
+                  "| Round trip p50 ms | Round trip p99 ms | Background Mbps "
+                  "| Failed probes | Runs |")
             pick = lambda key, p: lambda ok: spread([(r[key] or {}).get(p) for r in ok], 2)
             columns = [
                 pick("first_byte_ms", "p50"), pick("first_byte_ms", "p99"),
                 pick("round_trip_ms", "p50"), pick("round_trip_ms", "p99"),
+                lambda ok: spread([r.get("background_mbps") or None for r in ok]),
                 lambda ok: str(sum(r["failed"] for r in ok)),
             ]
         else:
