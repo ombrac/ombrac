@@ -62,15 +62,26 @@ pub trait Controller: Send + Sync {
     /// The known MTU for the current network path has been updated
     fn on_mtu_update(&mut self, new_mtu: u16);
 
+    /// There was less to send than the window and the pacing rate allowed
+    #[allow(unused_variables)]
+    fn on_app_limited(&mut self, now: Instant) {}
+
     /// Number of ack-eliciting bytes that may be in flight
     fn window(&self) -> u64;
+
+    /// Bytes per second to send at
+    ///
+    /// `None` spreads the window over a round trip.
+    fn pacing_rate(&self) -> Option<u64> {
+        None
+    }
 
     /// Retrieve implementation-specific metrics used to populate `qlog` traces when they are enabled
     fn metrics(&self) -> ControllerMetrics {
         ControllerMetrics {
             congestion_window: self.window(),
             ssthresh: None,
-            pacing_rate: None,
+            pacing_rate: self.pacing_rate().map(|rate| rate * 8),
         }
     }
 

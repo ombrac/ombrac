@@ -67,8 +67,7 @@ impl PathData {
             rtt: RttEstimator::new(config.initial_rtt),
             sending_ecn: true,
             pacing: Pacer::new(
-                config.initial_rtt,
-                congestion.initial_window(),
+                pacing_rate(&*congestion, config.initial_rtt),
                 config.get_initial_mtu(),
                 now,
             ),
@@ -107,11 +106,14 @@ impl PathData {
         now: Instant,
     ) -> Self {
         let congestion = prev.congestion.clone_box();
-        let smoothed_rtt = prev.rtt.get();
         Self {
             remote,
             rtt: prev.rtt,
-            pacing: Pacer::new(smoothed_rtt, congestion.window(), prev.current_mtu(), now),
+            pacing: Pacer::new(
+                pacing_rate(&*congestion, prev.rtt.get()),
+                prev.current_mtu(),
+                now,
+            ),
             sending_ecn: true,
             congestion,
             challenge: None,
@@ -138,11 +140,22 @@ impl PathData {
             .build(now, config.get_initial_mtu());
         self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
         self.pacing = Pacer::new(
-            self.rtt.get(),
-            self.congestion.initial_window(),
+            pacing_rate(&*self.congestion, self.rtt.get()),
             self.current_mtu(),
             now,
         );
+    }
+
+    /// Return how long to wait before sending `bytes_to_send`, if they can't be sent right away
+    pub(super) fn pacing_delay(&mut self, bytes_to_send: u64, now: Instant) -> Option<Instant> {
+        let rtt = self.rtt.get();
+        if rtt.is_zero() {
+            // The clock is too coarse to pace on this path
+            return None;
+        }
+        let rate = pacing_rate(&*self.congestion, rtt);
+        self.pacing
+            .delay(rate, bytes_to_send, self.current_mtu(), now)
     }
 
     /// Indicates whether we're a server that hasn't validated the peer's address and hasn't
@@ -353,6 +366,17 @@ impl InFlight {
     }
 }
 
+/// Bytes per second to send at
+///
+/// Without a rate from the controller, the window is sent in a little less than a round trip, as
+/// RFC 9002 section 7.7 recommends.
+fn pacing_rate(congestion: &dyn congestion::Controller, smoothed_rtt: Duration) -> f64 {
+    match congestion.pacing_rate() {
+        Some(rate) => rate as f64,
+        None => 1.25 * congestion.window() as f64 / smoothed_rtt.as_secs_f64().max(1e-6),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,35 +388,16 @@ mod tests {
         let remote = "203.0.113.1:4433".parse().unwrap();
         let mut path = PathData::new(remote, true, None, 0, now, &config);
         let mtu = path.current_mtu();
-        let window = path.congestion.window();
-
         for _ in 0..1000 {
-            if path
-                .pacing
-                .delay(path.rtt.get(), mtu.into(), mtu, window, now)
-                .is_some()
-            {
+            if path.pacing_delay(mtu.into(), now).is_some() {
                 break;
             }
             path.pacing.on_transmit(mtu);
         }
-        assert!(
-            path.pacing
-                .delay(path.rtt.get(), mtu.into(), mtu, window, now)
-                .is_some()
-        );
+        assert!(path.pacing_delay(mtu.into(), now).is_some());
 
         path.reset(now, &config);
 
-        assert_eq!(
-            path.pacing.delay(
-                path.rtt.get(),
-                path.current_mtu().into(),
-                path.current_mtu(),
-                path.congestion.window(),
-                now
-            ),
-            None
-        );
+        assert_eq!(path.pacing_delay(mtu.into(), now), None);
     }
 }
