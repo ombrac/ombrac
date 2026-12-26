@@ -37,6 +37,9 @@ SOCKS = "127.0.0.1:1080"
 # address. It only exists inside the namespaces.
 PUBLIC_IP = "11.0.0.1"
 TUN_CIDR = "10.98.0.1/24"
+# A plain TCP download between these two competes with the tunnel in the share
+# cases. Its own addresses give it its own route, and so its own congestion control.
+RIVAL_CLIENT_IP, RIVAL_SERVER_IP = "10.99.1.1", "10.99.1.2"
 MIB = 1 << 20
 
 # rtt, jitter and queue in ms, rate in Mbit/s, loss in percent per direction.
@@ -47,7 +50,11 @@ SCENARIOS = {
     "ocean": dict(rtt=150, jitter=0, loss=0.1, rate=1000, queue=100),
     "congested": dict(rtt=200, jitter=0, loss=1, rate=200, queue=100),
     "mobile": dict(rtt=60, jitter=10, loss=2, rate=50, queue=100),
+    "home": dict(rtt=50, jitter=0, loss=0, rate=100, queue=100),
+    "home-shallow": dict(rtt=50, jitter=0, loss=0, rate=100, queue=20),
 }
+# The home links are for the share cases. Run only when named.
+DEFAULT_SCENARIOS = [s for s in SCENARIOS if not s.startswith("home")]
 
 # Releases are pinned, so everyone who runs this compares the same versions.
 DOWNLOADS = {
@@ -214,7 +221,11 @@ CASES = {
     ],
     # 8 Mbit/s of 1000-byte packets, below the rate of every scenario.
     "udp": lambda opts: ["udp", "--secs", opts.secs, "--pps", 1000, "--size", 1000],
+    # One download next to a plain TCP download with the named congestion control.
+    "share-cubic": throughput("download", 1),
+    "share-bbr": throughput("download", 1),
 }
+DEFAULT_CASES = [c for c in CASES if not c.startswith("share")]
 
 
 # --- Environment -------------------------------------------------------------
@@ -359,6 +370,17 @@ def route_through_tun():
             time.sleep(0.05)
 
 
+def add_rival(congestion):
+    """Prepares the plain TCP download of the share cases and returns its target."""
+    sh("ip", "-n", CLIENT_NS, "addr", "add", f"{RIVAL_CLIENT_IP}/32", "dev", CLIENT_DEV)
+    sh("ip", "-n", SERVER_NS, "addr", "add", f"{RIVAL_SERVER_IP}/32", "dev", SERVER_DEV)
+    sh("ip", "-n", CLIENT_NS, "route", "add", RIVAL_SERVER_IP, "dev", CLIENT_DEV,
+       "src", RIVAL_CLIENT_IP)
+    sh("ip", "-n", SERVER_NS, "route", "add", RIVAL_CLIENT_IP, "dev", SERVER_DEV,
+       "src", RIVAL_SERVER_IP, "congctl", congestion)
+    return f"{RIVAL_SERVER_IP}:9000"
+
+
 def tun_device():
     links = json.loads(sh("ip", "-n", CLIENT_NS, "-j", "addr"))
     ip = TUN_CIDR.split("/")[0]
@@ -380,7 +402,7 @@ def kernel_drops():
 
 
 def usage(process):
-    """CPU seconds and peak memory in MiB of a running process."""
+    """CPU seconds and peak memory in MiB of a running process so far."""
     stat = Path(f"/proc/{process.pid}/stat").read_text().rsplit(")", 1)[1].split()
     cpu = (int(stat[11]) + int(stat[12])) / os.sysconf("SC_CLK_TCK")
     status = Path(f"/proc/{process.pid}/status").read_text()
@@ -417,13 +439,22 @@ def run_once(scenario, subject, case, repeat, opts):
 
         route = ["--target", address, *route]
         sh(*in_ns(CLIENT_NS, opts.cpus_tools, [tool, "wait", *route]))
-        before = {side: usage(p)[0] for side, p in tunnel.items()}
+        before = {side: usage(p) for side, p in tunnel.items()}
         name, *args = CASES[case](opts)
+        rival = None
+        if case.startswith("share-"):
+            rival_route = ["--target", add_rival(case.removeprefix("share-"))]
+            sh(*in_ns(CLIENT_NS, opts.cpus_tools, [tool, "wait", *rival_route]))
+            command = in_ns(CLIENT_NS, opts.cpus_tools, [tool, name, *rival_route, *args])
+            rival = processes.start("rival", command, stdout=subprocess.PIPE)
         output = sh(*in_ns(CLIENT_NS, opts.cpus_tools, [tool, name, *route, *args]))
         record.update(json.loads(output))
+        if rival:
+            record["rival_mbps"] = json.loads(rival.communicate()[0])["mbps"]
         for side, process in tunnel.items():
             cpu, peak = usage(process)
-            record[f"{side}_cpu_s"] = round(cpu - before[side], 2)
+            record[f"{side}_cpu_s"] = round(cpu - before[side][0], 2)
+            record[f"{side}_idle_mib"] = round(before[side][1], 1)
             record[f"{side}_peak_mib"] = round(peak, 1)
         record["kernel_drops"] = kernel_drops()
         record["link"] = finish()
@@ -499,7 +530,8 @@ def summary(r):
         return head + "ERROR " + r["error"]
     if "mbps" in r:
         failed = f"  {r['failed_streams']} streams failed" if r["failed_streams"] else ""
-        return head + f"{r['mbps']:.0f} Mbps{failed}"
+        rival = f", {r['rival_mbps']:.0f} for plain TCP" if "rival_mbps" in r else ""
+        return head + f"{r['mbps']:.0f} Mbps{rival}{failed}"
     if "first_byte_ms" in r:
         first, trip = r["first_byte_ms"], r["round_trip_ms"]
         if first is None:
@@ -550,6 +582,13 @@ def command_report(opts):
                 lambda ok: spread([r.get("client_peak_mib") for r in ok]),
                 lambda ok: spread([r.get("server_peak_mib") for r in ok]),
             ]
+        elif case.startswith("share"):
+            print("| Subject | Mbps | Plain TCP Mbps | Share of the subject % | Runs |")
+            columns = [
+                lambda ok: spread([r["mbps"] for r in ok]),
+                lambda ok: spread([r["rival_mbps"] for r in ok]),
+                lambda ok: spread([100 * r["mbps"] / (r["mbps"] + r["rival_mbps"]) for r in ok]),
+            ]
         elif case.startswith("latency"):
             print("| Subject | First byte p50 ms | First byte p99 ms "
                   "| Round trip p50 ms | Round trip p99 ms | Failed probes | Runs |")
@@ -591,11 +630,11 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
 
     run = commands.add_parser("run", help="run benchmarks and append the results to a file")
-    run.add_argument("--scenarios", type=names(SCENARIOS), default=list(SCENARIOS))
+    run.add_argument("--scenarios", type=names(SCENARIOS), default=DEFAULT_SCENARIOS)
     run.add_argument("--subjects", type=names(SUBJECTS),
                      default=[s for s in SUBJECTS if not s.endswith("-base")],
                      help="the -base subjects run older binaries from target/base")
-    run.add_argument("--cases", type=names(CASES), default=list(CASES))
+    run.add_argument("--cases", type=names(CASES), default=DEFAULT_CASES)
     run.add_argument("--repeats", type=int, default=5)
     run.add_argument("--first-repeat", type=int, default=1, help="number of the first repeat")
     run.add_argument("--secs", type=int, default=25, help="seconds measured per run")
