@@ -24,7 +24,7 @@ impl MtuDiscovery {
     ) -> Self {
         debug_assert!(
             initial_plpmtu >= min_mtu,
-            "initial_max_udp_payload_size must be at least {min_mtu}"
+            "the initial MTU is below the minimum"
         );
 
         let mut mtud = Self::with_state(
