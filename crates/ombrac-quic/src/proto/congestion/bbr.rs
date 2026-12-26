@@ -16,8 +16,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use quinn::congestion::{Controller, ControllerFactory};
-use quinn_proto::RttEstimator;
+use super::{Controller, ControllerFactory};
+use crate::proto::RttEstimator;
 
 const MIN_WINDOW_PACKETS: u64 = 4;
 const DEFAULT_INITIAL_WINDOW: u64 = 200 * 1200;
@@ -43,8 +43,10 @@ const PROBE_RTT_DURATION: Duration = Duration::from_millis(200);
 /// sending and acknowledging. Only matters where the round trip is short.
 const HOST_DELAY: Duration = Duration::from_millis(5);
 
+/// Configuration of the BBR controller
 #[derive(Debug, Clone)]
 pub struct BbrConfig {
+    /// Window before anything is known about the path, in bytes
     pub initial_window: u64,
 }
 

@@ -19,7 +19,7 @@ pub struct Config {
     pub root_ca_path: Option<PathBuf>,
     pub tls_cert_key_paths: Option<(PathBuf, PathBuf)>,
 
-    transport_config: Arc<quinn::TransportConfig>,
+    transport_config: Arc<ombrac_quic::TransportConfig>,
 }
 
 impl Config {
@@ -30,7 +30,7 @@ impl Config {
             enable_zero_rtt: false,
             enable_self_signed: false,
             alpn_protocols: Vec::new(),
-            transport_config: Arc::new(quinn::TransportConfig::default()),
+            transport_config: Arc::new(ombrac_quic::TransportConfig::default()),
         }
     }
 
@@ -38,16 +38,17 @@ impl Config {
         self.transport_config = Arc::new(config.0)
     }
 
-    fn build_endpoint_config(&self) -> Result<quinn::EndpointConfig> {
-        Ok(quinn::EndpointConfig::default())
+    fn build_endpoint_config(&self) -> Result<ombrac_quic::EndpointConfig> {
+        Ok(ombrac_quic::EndpointConfig::default())
     }
 
-    fn build_server_config(&self) -> Result<quinn::ServerConfig> {
-        use quinn::crypto::rustls::QuicServerConfig;
+    fn build_server_config(&self) -> Result<ombrac_quic::ServerConfig> {
+        use ombrac_quic::crypto::rustls::QuicServerConfig;
 
         let server_crypto = self.build_tls_config()?;
-        let mut server_config =
-            quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_crypto)?));
+        let mut server_config = ombrac_quic::ServerConfig::with_crypto(Arc::new(
+            QuicServerConfig::try_from(server_crypto)?,
+        ));
 
         server_config.transport_config(self.transport_config.clone());
 
@@ -109,8 +110,8 @@ impl Default for Config {
 }
 
 pub struct Server {
-    endpoint: Arc<quinn::Endpoint>,
-    receiver: Receiver<quinn::Connection>,
+    endpoint: Arc<ombrac_quic::Endpoint>,
+    receiver: Receiver<ombrac_quic::Connection>,
     shutdown_sender: watch::Sender<()>,
 }
 
@@ -121,9 +122,9 @@ impl Server {
         let server_config = config.build_server_config()?;
         let endpoint_config = config.build_endpoint_config()?;
 
-        let runtime =
-            quinn::default_runtime().ok_or_else(|| io::Error::other("No async runtime found"))?;
-        let endpoint = Arc::new(quinn::Endpoint::new_with_abstract_socket(
+        let runtime = ombrac_quic::default_runtime()
+            .ok_or_else(|| io::Error::other("No async runtime found"))?;
+        let endpoint = Arc::new(ombrac_quic::Endpoint::new_with_abstract_socket(
             endpoint_config,
             Some(server_config),
             runtime.wrap_udp_socket(socket)?,
@@ -144,8 +145,8 @@ impl Server {
 }
 
 async fn accept_loop(
-    endpoint: Arc<quinn::Endpoint>,
-    sender: Sender<quinn::Connection>,
+    endpoint: Arc<ombrac_quic::Endpoint>,
+    sender: Sender<ombrac_quic::Connection>,
     mut shutdown_receiver: watch::Receiver<()>,
 ) {
     loop {
@@ -178,7 +179,7 @@ async fn accept_loop(
 }
 
 impl crate::Acceptor for Server {
-    type Connection = quinn::Connection;
+    type Connection = ombrac_quic::Connection;
 
     async fn accept(&self) -> io::Result<Self::Connection> {
         match self.receiver.recv().await {

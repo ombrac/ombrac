@@ -1,4 +1,4 @@
-use quinn::{RecvStream, SendStream};
+use ombrac_quic::{RecvStream, SendStream};
 
 pub struct Stream(pub(crate) SendStream, pub(crate) RecvStream);
 

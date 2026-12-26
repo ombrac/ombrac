@@ -3,8 +3,8 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::Duration;
 
-use hickory_resolver::proto::rr::{RData, RecordType};
 use hickory_resolver::TokioResolver;
+use hickory_resolver::proto::rr::{RData, RecordType};
 use ombrac_macros::debug;
 use tokio::sync::OnceCell;
 
@@ -25,10 +25,18 @@ static DNS_RESOLVER: OnceCell<TokioResolver> = OnceCell::const_new();
 pub(crate) async fn get_dns_resolver() -> io::Result<&'static TokioResolver> {
     DNS_RESOLVER
         .get_or_try_init(|| async {
-            let builder = TokioResolver::builder_tokio()
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("failed to create dns resolver from system config: {e}")))?;
-            builder.build()
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("failed to build dns resolver: {e}")))
+            let builder = TokioResolver::builder_tokio().map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("failed to create dns resolver from system config: {e}"),
+                )
+            })?;
+            builder.build().map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("failed to build dns resolver: {e}"),
+                )
+            })
         })
         .await
 }
@@ -138,12 +146,21 @@ fn order_addresses(ipv6: Vec<IpAddr>, ipv4: Vec<IpAddr>, port: u16) -> Vec<Socke
         if pair == [None, None] {
             break;
         }
-        addrs.extend(pair.into_iter().flatten().map(|ip| SocketAddr::new(ip, port)));
+        addrs.extend(
+            pair.into_iter()
+                .flatten()
+                .map(|ip| SocketAddr::new(ip, port)),
+        );
     }
 
     // Most hosts without IPv6 still get IPv6 addresses for most domains.
     if both {
-        let reachable = |ipv6| addrs.iter().find(|a| a.is_ipv6() == ipv6).is_some_and(has_route);
+        let reachable = |ipv6| {
+            addrs
+                .iter()
+                .find(|a| a.is_ipv6() == ipv6)
+                .is_some_and(has_route)
+        };
         let (route6, route4) = (reachable(true), reachable(false));
         addrs.sort_by_key(|addr| !(if addr.is_ipv6() { route6 } else { route4 }));
     }
@@ -199,12 +216,9 @@ mod tests {
     #[tokio::test]
     async fn test_resolve_domain_nonexistent() {
         // .invalid TLD is guaranteed non-resolvable per RFC 2606
-        let err = resolve_domain(
-            b"this-absolutely-does-not-exist.ombrac-test-invalid",
-            80,
-        )
-        .await
-        .expect_err("non-existent domain should fail");
+        let err = resolve_domain(b"this-absolutely-does-not-exist.ombrac-test-invalid", 80)
+            .await
+            .expect_err("non-existent domain should fail");
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 
@@ -221,7 +235,11 @@ mod tests {
         let v6 = ip("100::1");
         let v4 = ip("127.0.0.1");
         let addrs = order_addresses(vec![v6], vec![v4], 80);
-        let expected = if has_route(&SocketAddr::new(v6, 80)) { v6 } else { v4 };
+        let expected = if has_route(&SocketAddr::new(v6, 80)) {
+            v6
+        } else {
+            v4
+        };
         assert_eq!(addrs.len(), 2);
         assert_eq!(addrs[0].ip(), expected);
     }

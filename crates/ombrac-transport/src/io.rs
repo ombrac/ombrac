@@ -134,13 +134,13 @@ where
 /// per RFC 9000). These are expected during normal operation and should be
 /// logged at a lower severity than genuine transport errors.
 ///
-/// The check works by downcasting the inner error source to [`quinn::WriteError`]
+/// The check works by downcasting the inner error source to [`ombrac_quic::WriteError`]
 /// rather than string-matching, so it is robust across quinn message format changes.
 pub fn is_clean_stream_close(error: &io::Error) -> bool {
     #[cfg(feature = "quic")]
     if let Some(inner) = error.get_ref() {
-        if let Some(write_err) = inner.downcast_ref::<quinn::WriteError>() {
-            return matches!(write_err, quinn::WriteError::Stopped(code) if *code == quinn::VarInt::from(0u32));
+        if let Some(write_err) = inner.downcast_ref::<ombrac_quic::WriteError>() {
+            return matches!(write_err, ombrac_quic::WriteError::Stopped(code) if *code == ombrac_quic::VarInt::from(0u32));
         }
     }
     false
@@ -392,7 +392,9 @@ mod tests {
     #[tokio::test]
     async fn test_copy_with_cancel_grows_its_buffer_without_losing_data() {
         // Fills the buffer at every size it takes, with an uneven end.
-        let data: Vec<u8> = (0..MAX_BUF_SIZE * 4 + 123).map(|i| (i % 251) as u8).collect();
+        let data: Vec<u8> = (0..MAX_BUF_SIZE * 4 + 123)
+            .map(|i| (i % 251) as u8)
+            .collect();
         let mut reader = MockReader::new(data.clone());
         let mut writer = MockWriter::new();
 

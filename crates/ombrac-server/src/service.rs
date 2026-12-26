@@ -255,24 +255,12 @@ async fn quic_server_from_config(config: &ServiceConfig) -> Result<QuicServer> {
             )?);
         }
         TlsMode::Insecure => {
-            warn!(
-                "================================================================"
-            );
-            warn!(
-                "TLS IS IN INSECURE MODE — self-signed certificates will be used."
-            );
-            warn!(
-                "This bypasses any meaningful authentication of the SERVER and"
-            );
-            warn!(
-                "is intended for local development and CI only. DO NOT use this"
-            );
-            warn!(
-                "mode on a network you don't control."
-            );
-            warn!(
-                "================================================================"
-            );
+            warn!("================================================================");
+            warn!("TLS IS IN INSECURE MODE — self-signed certificates will be used.");
+            warn!("This bypasses any meaningful authentication of the SERVER and");
+            warn!("is intended for local development and CI only. DO NOT use this");
+            warn!("mode on a network you don't control.");
+            warn!("================================================================");
             quic_config.enable_self_signed = true;
         }
     }

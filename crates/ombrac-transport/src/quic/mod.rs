@@ -1,4 +1,3 @@
-mod bbr;
 mod stream;
 
 pub mod client;
@@ -13,13 +12,13 @@ use std::time::Duration;
 use std::{fs, io};
 
 use ombrac_macros::info;
-use quinn::{IdleTimeout, VarInt};
+use ombrac_quic::{IdleTimeout, VarInt};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
 
 type Result<T> = std::result::Result<T, error::Error>;
 
-pub use quinn::Connection;
+pub use ombrac_quic::Connection;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum Congestion {
@@ -41,7 +40,7 @@ impl FromStr for Congestion {
 }
 
 #[derive(Debug, Default)]
-pub struct TransportConfig(pub(crate) quinn::TransportConfig);
+pub struct TransportConfig(pub(crate) ombrac_quic::TransportConfig);
 
 impl TransportConfig {
     pub fn congestion(
@@ -49,12 +48,12 @@ impl TransportConfig {
         congestion: Congestion,
         initial_window: Option<u64>,
     ) -> Result<&mut Self> {
-        use quinn::congestion;
+        use ombrac_quic::congestion;
 
         let congestion: Arc<dyn congestion::ControllerFactory + Send + Sync + 'static> =
             match congestion {
                 Congestion::Bbr => {
-                    let mut config = bbr::BbrConfig::default();
+                    let mut config = congestion::BbrConfig::default();
                     if let Some(value) = initial_window {
                         config.initial_window = value;
                     }
@@ -187,18 +186,18 @@ fn load_private_key(path: &Path) -> io::Result<PrivateKeyDer<'static>> {
 
 #[derive(Debug)]
 pub enum ConnectionError {
-    QuinnConnection(quinn::ConnectionError),
-    QuinnSendDatagram(quinn::SendDatagramError),
+    QuinnConnection(ombrac_quic::ConnectionError),
+    QuinnSendDatagram(ombrac_quic::SendDatagramError),
 }
 
-impl From<quinn::ConnectionError> for ConnectionError {
-    fn from(e: quinn::ConnectionError) -> Self {
+impl From<ombrac_quic::ConnectionError> for ConnectionError {
+    fn from(e: ombrac_quic::ConnectionError) -> Self {
         ConnectionError::QuinnConnection(e)
     }
 }
 
-impl From<quinn::SendDatagramError> for ConnectionError {
-    fn from(e: quinn::SendDatagramError) -> Self {
+impl From<ombrac_quic::SendDatagramError> for ConnectionError {
+    fn from(e: ombrac_quic::SendDatagramError) -> Self {
         ConnectionError::QuinnSendDatagram(e)
     }
 }
@@ -207,7 +206,7 @@ impl From<ConnectionError> for io::Error {
     fn from(e: ConnectionError) -> Self {
         match e {
             ConnectionError::QuinnConnection(error) => {
-                use quinn::ConnectionError::*;
+                use ombrac_quic::ConnectionError::*;
                 let kind = match error {
                     LocallyClosed | ConnectionClosed(_) | ApplicationClosed(_) | Reset => {
                         io::ErrorKind::ConnectionReset
@@ -218,7 +217,7 @@ impl From<ConnectionError> for io::Error {
                 io::Error::new(kind, error)
             }
             ConnectionError::QuinnSendDatagram(error) => {
-                use quinn::SendDatagramError::*;
+                use ombrac_quic::SendDatagramError::*;
                 let kind = match error {
                     ConnectionLost(_) => io::ErrorKind::ConnectionReset,
                     // Only this datagram is at fault; the connection is healthy.
@@ -231,18 +230,18 @@ impl From<ConnectionError> for io::Error {
     }
 }
 
-impl crate::Connection for quinn::Connection {
+impl crate::Connection for ombrac_quic::Connection {
     type Stream = stream::Stream;
 
     async fn accept_bidirectional(&self) -> io::Result<Self::Stream> {
-        let (send, recv) = quinn::Connection::accept_bi(self)
+        let (send, recv) = ombrac_quic::Connection::accept_bi(self)
             .await
             .map_err(ConnectionError::from)?;
         Ok(stream::Stream(send, recv))
     }
 
     async fn open_bidirectional(&self) -> io::Result<Self::Stream> {
-        let (send, recv) = quinn::Connection::open_bi(self)
+        let (send, recv) = ombrac_quic::Connection::open_bi(self)
             .await
             .map_err(ConnectionError::from)?;
         Ok(stream::Stream(send, recv))
@@ -250,29 +249,29 @@ impl crate::Connection for quinn::Connection {
 
     #[cfg(feature = "datagram")]
     async fn read_datagram(&self) -> io::Result<bytes::Bytes> {
-        quinn::Connection::read_datagram(self)
+        ombrac_quic::Connection::read_datagram(self)
             .await
             .map_err(|e| ConnectionError::from(e).into())
     }
 
     #[cfg(feature = "datagram")]
     async fn send_datagram(&self, data: bytes::Bytes) -> io::Result<()> {
-        quinn::Connection::send_datagram_wait(self, data)
+        ombrac_quic::Connection::send_datagram_wait(self, data)
             .await
             .map_err(|e| ConnectionError::from(e).into())
     }
 
     fn remote_address(&self) -> io::Result<std::net::SocketAddr> {
-        Ok(quinn::Connection::remote_address(self))
+        Ok(ombrac_quic::Connection::remote_address(self))
     }
 
     #[cfg(feature = "datagram")]
     fn max_datagram_size(&self) -> Option<usize> {
-        quinn::Connection::max_datagram_size(self)
+        ombrac_quic::Connection::max_datagram_size(self)
     }
 
     fn id(&self) -> usize {
-        quinn::Connection::stable_id(self)
+        ombrac_quic::Connection::stable_id(self)
     }
 
     fn close(&self, error_code: u32, reason: &[u8]) {

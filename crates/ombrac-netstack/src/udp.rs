@@ -114,9 +114,7 @@ impl SplitRead {
         let udp_packet = match smoltcp::wire::UdpPacket::new_checked(udp_segment) {
             Ok(p) => p,
             Err(_e) => {
-                error!(
-                    "invalid UDP packet: {_e}, src_ip: {src_ip}, dst_ip: {dst_ip}"
-                );
+                error!("invalid UDP packet: {_e}, src_ip: {src_ip}, dst_ip: {dst_ip}");
                 return None;
             }
         };
@@ -291,8 +289,7 @@ mod tests {
         let mut reader = SplitRead { recv: rx };
 
         // Build a raw IPv4+UDP frame and inject it.
-        let builder =
-            PacketBuilder::ipv4([10, 0, 0, 1], [10, 0, 0, 2], 64).udp(2000, 53);
+        let builder = PacketBuilder::ipv4([10, 0, 0, 1], [10, 0, 0, 2], 64).udp(2000, 53);
         let payload = b"query";
         let mut frame = Vec::with_capacity(builder.size(payload.len()));
         builder.write(&mut frame, payload).unwrap();
@@ -317,7 +314,9 @@ mod tests {
 
         // `None` ends the UDP forwarding of the TUN endpoint, so a malformed
         // packet must not lead to it.
-        tx.send(Packet::new(Bytes::from_static(&[0xff, 0xff, 0xff]))).await.unwrap();
+        tx.send(Packet::new(Bytes::from_static(&[0xff, 0xff, 0xff])))
+            .await
+            .unwrap();
         tx.send(Packet::new(Bytes::from(frame))).await.unwrap();
         drop(tx);
 

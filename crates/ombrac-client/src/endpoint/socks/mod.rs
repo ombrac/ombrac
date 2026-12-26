@@ -23,10 +23,7 @@ use protocol::{Address, Reply, Request, VERSION, encode_reply};
 
 #[cfg(feature = "datagram")]
 use {
-    crate::connection::UdpSession,
-    bytes::Bytes,
-    protocol::UdpPacket,
-    std::net::IpAddr,
+    crate::connection::UdpSession, bytes::Bytes, protocol::UdpPacket, std::net::IpAddr,
     tokio::net::UdpSocket,
 };
 

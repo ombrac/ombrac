@@ -75,38 +75,33 @@ fn bench_udp_send_via_stack(c: &mut Criterion) {
 
     for &size in sizes {
         group.throughput(Throughput::Bytes(size as u64));
-        group.bench_with_input(
-            BenchmarkId::from_parameter(size),
-            &size,
-            |b, &size| {
-                b.to_async(&runtime).iter_batched(
-                    || {
-                        let mut cfg = NetStackConfig::default();
-                        cfg.number_workers = 1;
-                        cfg.channel_size = 256;
-                        let (stack, _tcp, udp) = NetStack::new(cfg);
-                        let (sink, source) = stack.split();
-                        // Hold sink so the channel stays open; return source + writer.
-                        let payload = Bytes::from(vec![0u8; size]);
-                        (sink, source, udp, payload)
-                    },
-                    |(_sink, mut source, udp, payload)| async move {
-                        let (_r, mut w) = udp.split();
-                        let src = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 1000));
-                        let dst =
-                            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 53));
-                        let pkt = NsUdpPacket {
-                            data: Packet::new(payload.clone()),
-                            src_addr: src,
-                            dst_addr: dst,
-                        };
-                        w.send(pkt).await.unwrap();
-                        let _ = source.next().await;
-                    },
-                    criterion::BatchSize::SmallInput,
-                );
-            },
-        );
+        group.bench_with_input(BenchmarkId::from_parameter(size), &size, |b, &size| {
+            b.to_async(&runtime).iter_batched(
+                || {
+                    let mut cfg = NetStackConfig::default();
+                    cfg.number_workers = 1;
+                    cfg.channel_size = 256;
+                    let (stack, _tcp, udp) = NetStack::new(cfg);
+                    let (sink, source) = stack.split();
+                    // Hold sink so the channel stays open; return source + writer.
+                    let payload = Bytes::from(vec![0u8; size]);
+                    (sink, source, udp, payload)
+                },
+                |(_sink, mut source, udp, payload)| async move {
+                    let (_r, mut w) = udp.split();
+                    let src = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 1000));
+                    let dst = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 53));
+                    let pkt = NsUdpPacket {
+                        data: Packet::new(payload.clone()),
+                        src_addr: src,
+                        dst_addr: dst,
+                    };
+                    w.send(pkt).await.unwrap();
+                    let _ = source.next().await;
+                },
+                criterion::BatchSize::SmallInput,
+            );
+        });
     }
     group.finish();
 }

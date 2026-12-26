@@ -20,7 +20,7 @@ pub struct Config {
     pub root_ca_path: Option<PathBuf>,
     pub client_cert_key_paths: Option<(PathBuf, PathBuf)>,
 
-    transport_config: Arc<quinn::TransportConfig>,
+    transport_config: Arc<ombrac_quic::TransportConfig>,
 }
 
 impl Config {
@@ -39,7 +39,7 @@ impl Config {
             skip_server_verification: false,
             enable_zero_rtt: false,
             alpn_protocols: Vec::new(),
-            transport_config: Arc::new(quinn::TransportConfig::default()),
+            transport_config: Arc::new(ombrac_quic::TransportConfig::default()),
         }
     }
 
@@ -47,16 +47,16 @@ impl Config {
         self.transport_config = Arc::new(config.0)
     }
 
-    fn build_endpoint_config(&self) -> Result<quinn::EndpointConfig> {
-        Ok(quinn::EndpointConfig::default())
+    fn build_endpoint_config(&self) -> Result<ombrac_quic::EndpointConfig> {
+        Ok(ombrac_quic::EndpointConfig::default())
     }
 
-    fn build_client_config(&self) -> Result<quinn::ClientConfig> {
-        use quinn::crypto::rustls::QuicClientConfig;
+    fn build_client_config(&self) -> Result<ombrac_quic::ClientConfig> {
+        use ombrac_quic::crypto::rustls::QuicClientConfig;
 
         let crypto_config = Arc::new(QuicClientConfig::try_from(self.build_tls_config()?)?);
 
-        let mut client_config = quinn::ClientConfig::new(crypto_config);
+        let mut client_config = ombrac_quic::ClientConfig::new(crypto_config);
         client_config.transport_config(self.transport_config.clone());
 
         Ok(client_config)
@@ -100,7 +100,7 @@ impl Config {
 
 pub struct Client {
     config: Config,
-    endpoint: quinn::Endpoint,
+    endpoint: ombrac_quic::Endpoint,
 }
 
 fn bind(addr: SocketAddr) -> io::Result<UdpSocket> {
@@ -115,9 +115,9 @@ impl Client {
         let client_config = config.build_client_config()?;
         let endpoint_config = config.build_endpoint_config()?;
 
-        let runtime =
-            quinn::default_runtime().ok_or_else(|| io::Error::other("no async runtime found"))?;
-        let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
+        let runtime = ombrac_quic::default_runtime()
+            .ok_or_else(|| io::Error::other("no async runtime found"))?;
+        let mut endpoint = ombrac_quic::Endpoint::new_with_abstract_socket(
             endpoint_config,
             None,
             runtime.wrap_udp_socket(socket)?,
@@ -137,7 +137,7 @@ impl Client {
         Ok(())
     }
 
-    pub async fn connect(&self) -> Result<quinn::Connection> {
+    pub async fn connect(&self) -> Result<ombrac_quic::Connection> {
         let connecting = self
             .endpoint
             .connect(self.config.server_addr, &self.config.server_name)?;
@@ -173,7 +173,7 @@ impl Client {
 }
 
 impl crate::Initiator for Client {
-    type Connection = quinn::Connection;
+    type Connection = ombrac_quic::Connection;
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         Client::local_addr(self).map_err(io::Error::other)

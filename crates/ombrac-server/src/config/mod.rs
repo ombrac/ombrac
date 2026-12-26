@@ -4,9 +4,7 @@ use std::path::PathBuf;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
-use ombrac_transport::quic::{
-    Congestion, DEFAULT_SEND_WINDOW, DEFAULT_STREAM_RECEIVE_WINDOW,
-};
+use ombrac_transport::quic::{Congestion, DEFAULT_SEND_WINDOW, DEFAULT_STREAM_RECEIVE_WINDOW};
 
 pub mod cli;
 pub mod json;
@@ -537,7 +535,7 @@ mod tests {
         };
 
         let cli = cli::CliConfig {
-            secret: None, // JSON wins
+            secret: None,                                    // JSON wins
             listen: Some("127.0.0.1:6666".parse().unwrap()), // CLI wins
             transport: TransportConfig {
                 idle_timeout: Some(99999), // CLI wins
@@ -605,10 +603,7 @@ mod tests {
     #[test]
     fn tls_mode_kebab_case_serialization() {
         assert_eq!(serde_json::to_string(&TlsMode::Tls).unwrap(), "\"tls\"");
-        assert_eq!(
-            serde_json::to_string(&TlsMode::MTls).unwrap(),
-            "\"m-tls\""
-        );
+        assert_eq!(serde_json::to_string(&TlsMode::MTls).unwrap(), "\"m-tls\"");
         assert_eq!(
             serde_json::to_string(&TlsMode::Insecure).unwrap(),
             "\"insecure\""
@@ -638,13 +633,9 @@ mod tests {
 
     #[test]
     fn load_from_file_reads_real_file() {
-        let path = std::env::temp_dir()
-            .join(format!("ombrac-server-cfg-{}.json", std::process::id()));
-        std::fs::write(
-            &path,
-            r#"{"secret":"abc","listen":"127.0.0.1:9999"}"#,
-        )
-        .unwrap();
+        let path =
+            std::env::temp_dir().join(format!("ombrac-server-cfg-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"secret":"abc","listen":"127.0.0.1:9999"}"#).unwrap();
 
         let cfg = load_from_file(&path).unwrap();
         assert_eq!(cfg.secret, "abc");

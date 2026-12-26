@@ -93,8 +93,8 @@ fn bench_reassembly_in_order(c: &mut Criterion) {
     let mut group = c.benchmark_group("reassembly/in_order");
     for &total in sizes {
         let data = Bytes::from(vec![1u8; total]);
-        let fragments: Vec<UdpPacket> = UdpPacket::split_packet(1, addr.clone(), data, chunk, 0)
-            .collect();
+        let fragments: Vec<UdpPacket> =
+            UdpPacket::split_packet(1, addr.clone(), data, chunk, 0).collect();
 
         group.throughput(Throughput::Bytes(total as u64));
         group.bench_with_input(

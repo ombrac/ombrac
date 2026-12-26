@@ -440,24 +440,12 @@ async fn quic_client_from_config(config: &ServiceConfig) -> io::Result<QuicClien
             quic_config.client_cert_key_paths = Some((client_cert, client_key));
         }
         TlsMode::Insecure => {
-            warn!(
-                "================================================================"
-            );
-            warn!(
-                "TLS IS IN INSECURE MODE — SERVER CERTIFICATE VERIFICATION DISABLED."
-            );
-            warn!(
-                "Traffic is encrypted, but the server identity is NOT validated."
-            );
-            warn!(
-                "An attacker on the network path can impersonate the server."
-            );
-            warn!(
-                "Use this mode only for local development and CI."
-            );
-            warn!(
-                "================================================================"
-            );
+            warn!("================================================================");
+            warn!("TLS IS IN INSECURE MODE — SERVER CERTIFICATE VERIFICATION DISABLED.");
+            warn!("Traffic is encrypted, but the server identity is NOT validated.");
+            warn!("An attacker on the network path can impersonate the server.");
+            warn!("Use this mode only for local development and CI.");
+            warn!("================================================================");
             quic_config.skip_server_verification = true;
         }
     }

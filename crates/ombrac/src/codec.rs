@@ -70,7 +70,7 @@ mod tests {
 
     use super::*;
     use crate::protocol::{
-        ClientHello, ConnectErrorKind, ServerConnectResponse, PROTOCOL_VERSION, decode, encode,
+        ClientHello, ConnectErrorKind, PROTOCOL_VERSION, ServerConnectResponse, decode, encode,
     };
 
     // ── Group G: length_codec() encoder / decoder ────────────────────────────

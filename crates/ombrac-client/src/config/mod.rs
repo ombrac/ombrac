@@ -4,9 +4,7 @@ use std::path::PathBuf;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
-use ombrac_transport::quic::{
-    Congestion, DEFAULT_SEND_WINDOW, DEFAULT_STREAM_RECEIVE_WINDOW,
-};
+use ombrac_transport::quic::{Congestion, DEFAULT_SEND_WINDOW, DEFAULT_STREAM_RECEIVE_WINDOW};
 
 pub mod cli;
 pub mod json;
@@ -602,11 +600,7 @@ mod tests {
     fn load_from_file_reads_real_file() {
         let dir = std::env::temp_dir();
         let path = dir.join(format!("ombrac-client-cfg-{}.json", std::process::id()));
-        std::fs::write(
-            &path,
-            r#"{"secret":"k","server":"1.1.1.1:443"}"#,
-        )
-        .unwrap();
+        std::fs::write(&path, r#"{"secret":"k","server":"1.1.1.1:443"}"#).unwrap();
 
         let cfg = load_from_file(&path).unwrap();
         assert_eq!(cfg.secret, "k");
@@ -630,10 +624,7 @@ mod tests {
             "endpoint": { "socks": "127.0.0.1:1080" }
         }"#;
         let cfg = load_from_json(json).unwrap();
-        assert_eq!(
-            cfg.endpoint.socks.unwrap().to_string(),
-            "127.0.0.1:1080"
-        );
+        assert_eq!(cfg.endpoint.socks.unwrap().to_string(), "127.0.0.1:1080");
     }
 
     #[test]

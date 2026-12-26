@@ -20,8 +20,8 @@ use ombrac::protocol::{Address, Secret};
 use ombrac_client::client::Client as TunnelClient;
 use ombrac_server::connection::ConnectionAcceptor;
 use ombrac_transport::quic::Connection as QuicConnection;
-use ombrac_transport::quic::client::{Client as QuicClient, Config as QuicClientCfg};
 use ombrac_transport::quic::TransportConfig as QuicTransportCfg;
+use ombrac_transport::quic::client::{Client as QuicClient, Config as QuicClientCfg};
 use ombrac_transport::quic::server::{Config as QuicServerCfg, Server as QuicServer};
 
 fn random_secret() -> Secret {
@@ -268,7 +268,10 @@ async fn e2e_real_quic_destination_refused_is_reported() {
     // Pick a port that very likely has no listener.
     let dest: Address = "127.0.0.1:1".try_into().unwrap();
     let result = harness.client.open_bidirectional(dest).await;
-    assert!(result.is_err(), "expected error for closed destination port");
+    assert!(
+        result.is_err(),
+        "expected error for closed destination port"
+    );
     let err = result.err().unwrap();
     assert!(matches!(
         err.kind(),
@@ -307,7 +310,10 @@ async fn e2e_real_quic_invalid_secret_is_rejected() {
 
     let quic_client = QuicClient::new(client_cfg).unwrap();
     let result = TunnelClient::new(quic_client, wrong_secret, None).await;
-    assert!(result.is_err(), "client should be rejected with wrong secret");
+    assert!(
+        result.is_err(),
+        "client should be rejected with wrong secret"
+    );
 }
 
 #[tokio::test]

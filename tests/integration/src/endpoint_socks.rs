@@ -186,7 +186,13 @@ async fn socks_connect_domain_relays_to_echo() -> io::Result<()> {
     // the domain so the tunnel server resolves it deterministically to the
     // IPv4 echo server (avoiding "localhost" dual-stack ambiguity).
     let host = b"127.0.0.1";
-    let mut req = vec![SOCKS5_VERSION, CMD_CONNECT, 0x00, ATYP_DOMAIN, host.len() as u8];
+    let mut req = vec![
+        SOCKS5_VERSION,
+        CMD_CONNECT,
+        0x00,
+        ATYP_DOMAIN,
+        host.len() as u8,
+    ];
     req.extend_from_slice(host);
     req.extend_from_slice(&echo.port().to_be_bytes());
     client.write_all(&req).await?;
@@ -214,7 +220,10 @@ async fn socks_connect_refused_returns_error_reply() -> io::Result<()> {
     // Port 1 on loopback: nothing should be listening.
     let dead: SocketAddr = "127.0.0.1:1".parse().unwrap();
     let rep = send_connect_ipv4(&mut client, dead).await?;
-    assert_ne!(rep, 0x00, "expected a non-success reply for refused connect");
+    assert_ne!(
+        rep, 0x00,
+        "expected a non-success reply for refused connect"
+    );
 
     let _ = shutdown.send(());
     Ok(())
@@ -231,7 +240,10 @@ async fn socks_rejects_unsupported_method() -> io::Result<()> {
     let mut reply = [0u8; 2];
     client.read_exact(&mut reply).await?;
     assert_eq!(reply[0], SOCKS5_VERSION);
-    assert_eq!(reply[1], 0xFF, "server should reject with NO_ACCEPTABLE_METHOD");
+    assert_eq!(
+        reply[1], 0xFF,
+        "server should reject with NO_ACCEPTABLE_METHOD"
+    );
 
     let _ = shutdown.send(());
     Ok(())
@@ -246,7 +258,9 @@ async fn socks_bind_is_unsupported() -> io::Result<()> {
     negotiate_no_auth(&mut client).await?;
 
     let dst: SocketAddr = "127.0.0.1:9".parse().unwrap();
-    let SocketAddr::V4(v4) = dst else { unreachable!() };
+    let SocketAddr::V4(v4) = dst else {
+        unreachable!()
+    };
     let mut req = vec![SOCKS5_VERSION, CMD_BIND, 0x00, ATYP_IPV4];
     req.extend_from_slice(&v4.ip().octets());
     req.extend_from_slice(&v4.port().to_be_bytes());
@@ -281,7 +295,18 @@ async fn socks_udp_associate_relays_datagram() -> io::Result<()> {
     let mut control = TcpStream::connect(proxy_addr).await?;
     negotiate_no_auth(&mut control).await?;
     control
-        .write_all(&[SOCKS5_VERSION, CMD_ASSOCIATE, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0])
+        .write_all(&[
+            SOCKS5_VERSION,
+            CMD_ASSOCIATE,
+            0x00,
+            ATYP_IPV4,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ])
         .await?;
 
     // Reply carries the relay's bound address.
@@ -332,7 +357,18 @@ async fn socks_udp_oversized_datagram_keeps_association() -> io::Result<()> {
     let mut control = TcpStream::connect(proxy_addr).await?;
     negotiate_no_auth(&mut control).await?;
     control
-        .write_all(&[SOCKS5_VERSION, CMD_ASSOCIATE, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0])
+        .write_all(&[
+            SOCKS5_VERSION,
+            CMD_ASSOCIATE,
+            0x00,
+            ATYP_IPV4,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ])
         .await?;
     let mut reply = [0u8; 10];
     control.read_exact(&mut reply).await?;
