@@ -72,7 +72,10 @@ impl Config {
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         }
 
-        let config_builder = rustls::ClientConfig::builder().with_root_certificates(roots);
+        let config_builder =
+            rustls::ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])?
+                .with_root_certificates(roots);
 
         let mut tls_config = if let Some((cert_path, key_path)) = &self.client_cert_key_paths {
             let client_certs = super::load_certificates(cert_path)?;
@@ -97,6 +100,32 @@ impl Config {
 
         Ok(tls_config)
     }
+}
+
+/// Offers the cipher first that this device computes fastest. The server follows this order.
+///
+/// The default order starts with AES-256, whose longer key only costs time here: nobody can search
+/// through the keys of AES-128 either. Devices without instructions for AES, such as many routers,
+/// are several times faster with ChaCha20.
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    use rustls::CipherSuite;
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let has_aes = std::arch::is_x86_feature_detected!("aes");
+    #[cfg(target_arch = "aarch64")]
+    let has_aes = std::arch::is_aarch64_feature_detected!("aes");
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    let has_aes = false;
+
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider
+        .cipher_suites
+        .sort_by_key(|suite| match suite.suite() {
+            CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => has_aes as u8 * 2,
+            CipherSuite::TLS13_AES_128_GCM_SHA256 => 1,
+            _ => 2,
+        });
+    provider
 }
 
 const CLOSE_REASON: &[u8] = b"Client shutting down";
