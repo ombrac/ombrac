@@ -81,6 +81,13 @@ impl RangeSet {
         true
     }
 
+    /// Find the range that contains `x`
+    pub fn find(&self, x: u64) -> Option<Range<u64>> {
+        self.pred(x)
+            .filter(|&(_, end)| x < end)
+            .map(|(start, end)| start..end)
+    }
+
     /// Find closest range to `x` that begins at or before it
     fn pred(&self, x: u64) -> Option<(u64, u64)> {
         self.0

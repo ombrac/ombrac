@@ -141,6 +141,14 @@ impl Assembler {
                 {
                     block.extend_from_slice(new);
                 }
+                // The block before this is full, so more is likely to come.
+                Some((&start, block))
+                    if start + block.len() as u64 == offset && block.len() >= MAX_BLOCK / 2 =>
+                {
+                    let mut block = BytesMut::with_capacity(MAX_BLOCK);
+                    block.extend_from_slice(new);
+                    self.waiting.insert(offset, block);
+                }
                 _ => {
                     self.waiting.insert(offset, BytesMut::from(new));
                 }

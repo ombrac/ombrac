@@ -8,14 +8,11 @@ use crate::proto::{VarInt, range_set::RangeSet};
 #[derive(Default, Debug)]
 pub(super) struct SendBuffer {
     /// Data queued by the application but not yet acknowledged. May or may not have been sent.
-    ///
-    /// Each segment has the stream offset of its first byte, so that data can be found without
-    /// walking the queue, which holds thousands of segments on a fast link with a long delay.
-    unacked_segments: VecDeque<(u64, Bytes)>,
+    unacked_segments: VecDeque<Segment>,
     /// Total size of `unacked_segments`
     unacked_len: usize,
-    /// Acknowledged bytes removed from the first segment's view but still held by its allocation
-    front_trimmed: usize,
+    /// Bytes that `unacked_segments` keep in memory, including acknowledged ones
+    held: usize,
     /// The first offset that hasn't been written by the application, i.e. the offset past the end of `unacked`
     offset: u64,
     /// The first offset that hasn't been sent
@@ -24,10 +21,23 @@ pub(super) struct SendBuffer {
     unsent: u64,
     /// Acknowledged ranges which couldn't be discarded yet as they don't include the earliest
     /// offset in `unacked`
-    // TODO: Recover storage from these by compacting (#700)
     acks: RangeSet,
     /// Previously transmitted ranges deemed lost
     retransmits: RangeSet,
+}
+
+/// Data from a single write
+#[derive(Debug)]
+struct Segment {
+    /// Stream offset of the first byte, so that data can be found without walking the queue, which
+    /// holds thousands of segments on a fast link with a long delay
+    start: u64,
+    len: usize,
+    /// Empty once all of it was acknowledged. After a loss that happens long before the data ahead
+    /// of it is acknowledged, and what is sent in the meantime would take a lot of memory.
+    data: Bytes,
+    /// Size of `data` when it was written
+    allocated: usize,
 }
 
 impl SendBuffer {
@@ -39,9 +49,16 @@ impl SendBuffer {
     /// Append application data to the end of the stream
     pub(super) fn write(&mut self, data: Bytes) {
         let start = self.offset;
-        self.unacked_len += data.len();
-        self.offset += data.len() as u64;
-        self.unacked_segments.push_back((start, data));
+        let len = data.len();
+        self.unacked_len += len;
+        self.held += len;
+        self.offset += len as u64;
+        self.unacked_segments.push_back(Segment {
+            start,
+            len,
+            data,
+            allocated: len,
+        });
     }
 
     /// Discard a range of acknowledged stream data
@@ -51,7 +68,7 @@ impl SendBuffer {
         range.start = base_offset.max(range.start);
         range.end = base_offset.max(range.end);
 
-        self.acks.insert(range);
+        self.acks.insert(range.clone());
 
         while self.acks.min() == Some(self.offset - self.unacked_len as u64) {
             let prefix = self.acks.pop_min().unwrap();
@@ -59,25 +76,51 @@ impl SendBuffer {
 
             self.unacked_len -= to_advance;
             while to_advance > 0 {
-                let (start, front) = self
+                let front = self
                     .unacked_segments
                     .front_mut()
                     .expect("Expected buffered data");
 
-                if front.len() <= to_advance {
-                    to_advance -= front.len();
+                if front.len <= to_advance {
+                    to_advance -= front.len;
+                    if !front.data.is_empty() {
+                        self.held -= front.allocated;
+                    }
                     self.unacked_segments.pop_front();
-                    self.front_trimmed = 0;
 
                     if self.unacked_segments.len() * 4 < self.unacked_segments.capacity() {
                         self.unacked_segments.shrink_to_fit();
                     }
                 } else {
-                    front.advance(to_advance);
-                    *start += to_advance as u64;
-                    self.front_trimmed += to_advance;
+                    front.data.advance(to_advance);
+                    front.start += to_advance as u64;
+                    front.len -= to_advance;
                     to_advance = 0;
                 }
+            }
+        }
+
+        self.release(range);
+    }
+
+    /// Free the segments in `range` that are acknowledged as a whole
+    fn release(&mut self, range: Range<u64>) {
+        let Some(acked) = self.acks.find(range.start) else {
+            return;
+        };
+        let first = self
+            .unacked_segments
+            .partition_point(|s| s.start + s.len as u64 <= range.start);
+        for segment in self.unacked_segments.range_mut(first..) {
+            if segment.start >= range.end {
+                break;
+            }
+            let is_acked = acked.start <= segment.start
+                && segment.start + segment.len as u64 <= acked.end
+                && !segment.data.is_empty();
+            if is_acked {
+                segment.data = Bytes::new();
+                self.held -= segment.allocated;
             }
         }
     }
@@ -148,17 +191,17 @@ impl SendBuffer {
     pub(super) fn get(&self, offsets: Range<u64>) -> &[u8] {
         let next = self
             .unacked_segments
-            .partition_point(|&(start, _)| start <= offsets.start);
-        let Some((segment_start, segment)) = next
+            .partition_point(|segment| segment.start <= offsets.start);
+        let Some(segment) = next
             .checked_sub(1)
             .and_then(|index| self.unacked_segments.get(index))
         else {
             return &[];
         };
 
-        let start = (offsets.start - segment_start) as usize;
-        let end = (offsets.end - segment_start) as usize;
-        segment.get(start..end.min(segment.len())).unwrap_or(&[])
+        let start = (offsets.start - segment.start) as usize;
+        let end = (offsets.end - segment.start) as usize;
+        segment.data.get(start..end.min(segment.len)).unwrap_or(&[])
     }
 
     /// Release abandoned data while preserving the final offset for RESET_STREAM
@@ -206,7 +249,7 @@ impl SendBuffer {
 
     /// Bytes still retained from application writes, including acknowledged data
     pub(super) fn buffered(&self) -> u64 {
-        (self.unacked_len + self.front_trimmed) as u64
+        self.held as u64
     }
 }
 
@@ -355,7 +398,11 @@ mod tests {
         buf.ack(3..5);
         assert_eq!(aggregate_unacked(&buf), &MSG[5..]);
         buf.ack(7..9);
-        assert_eq!(aggregate_unacked(&buf), &MSG[5..]);
+        // SEG4 is not needed any more, but part of SEG3 is
+        assert_eq!(
+            aggregate_unacked(&buf),
+            [SEG2.split_at(3).1, SEG3, SEG5].concat()
+        );
         buf.ack(4..7);
         assert_eq!(aggregate_unacked(&buf), &MSG[9..]);
         buf.ack(0..MSG_LEN);
@@ -404,10 +451,37 @@ mod tests {
         assert!(buf.acks.is_empty());
     }
 
+    #[test]
+    fn acknowledged_segments_are_released_out_of_order() {
+        let mut buf = SendBuffer::new();
+        for _ in 0..4 {
+            buf.write(Bytes::from_static(&[7; 100]));
+        }
+        assert_eq!(buf.poll_transmit(1000), (0..400, true));
+
+        // Part of the second segment, and all of the third one
+        buf.ack(150..300);
+        assert_eq!(buf.buffered(), 300);
+        // The rest of the second one
+        buf.ack(90..150);
+        assert_eq!(buf.buffered(), 200);
+        assert_eq!(buf.get(0..90), &[7; 90]);
+        assert_eq!(buf.get(300..400), &[7; 100]);
+
+        buf.ack(0..90);
+        assert_eq!(buf.buffered(), 100);
+        assert!(buf.acks.is_empty());
+        buf.ack(300..350);
+        assert_eq!(buf.buffered(), 100, "part of it is still needed");
+        buf.ack(350..400);
+        assert_eq!(buf.buffered(), 0);
+        assert!(buf.is_fully_acked());
+    }
+
     fn aggregate_unacked(buf: &SendBuffer) -> Vec<u8> {
         let mut result = Vec::new();
-        for (_, segment) in buf.unacked_segments.iter() {
-            result.extend_from_slice(&segment[..]);
+        for segment in buf.unacked_segments.iter() {
+            result.extend_from_slice(&segment.data);
         }
         result
     }
