@@ -197,12 +197,14 @@ impl Server {
 
         // What the application has sent together with its request
         let early_data = parts.read_buf;
-        if let Err(e) = dest_stream.write_all(&early_data).await {
-            return (RelayStats::default(), Err(e));
-        }
-
-        let (mut stats, result) = relay(&mut stream, dest_stream).await;
-        stats.to_tunnel += early_data.len() as u64;
+        let (stats, result) = match dest_stream.write_all(&early_data).await {
+            Ok(()) => {
+                let (mut stats, result) = relay(&mut stream, dest_stream).await;
+                stats.to_tunnel += early_data.len() as u64;
+                (stats, result)
+            }
+            Err(e) => (RelayStats::default(), Err(e)),
+        };
         if result.is_err() {
             // Reset the connection, or the application would take what it
             // received for everything.
