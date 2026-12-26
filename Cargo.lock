@@ -1976,6 +1976,7 @@ dependencies = [
  "futures",
  "ombrac-macros",
  "quinn",
+ "quinn-proto",
  "rcgen",
  "rustls",
  "rustls-pemfile",

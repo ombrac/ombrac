@@ -1,3 +1,4 @@
+mod bbr;
 mod stream;
 
 pub mod client;
@@ -53,9 +54,9 @@ impl TransportConfig {
         let congestion: Arc<dyn congestion::ControllerFactory + Send + Sync + 'static> =
             match congestion {
                 Congestion::Bbr => {
-                    let mut config = congestion::BbrConfig::default();
+                    let mut config = bbr::BbrConfig::default();
                     if let Some(value) = initial_window {
-                        config.initial_window(value);
+                        config.initial_window = value;
                     }
                     Arc::new(config)
                 }

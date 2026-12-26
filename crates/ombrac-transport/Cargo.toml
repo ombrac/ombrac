@@ -20,7 +20,8 @@ tracing = [
 datagram = []
 
 quic = [
-    "quinn", 
+    "quinn",
+    "dep:quinn-proto",
     "rustls", 
     "rustls-pemfile", 
     "aws-lc-rs", 
@@ -41,6 +42,7 @@ serde = { workspace = true, features = ["derive"] }
 async-channel = { workspace = true, features = ["std"] }
 auto_impl = { workspace = true }
 quinn = { workspace = true, features = ["runtime-tokio", "rustls-aws-lc-rs"], optional = true }
+quinn-proto = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 aws-lc-rs = { workspace = true, features = ["bindgen"], optional = true }
 webpki-roots = { workspace = true, optional = true }
