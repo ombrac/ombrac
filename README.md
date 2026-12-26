@@ -64,6 +64,7 @@ ombrac-client \
 
 - [Configuration Reference](./docs/configuration.md)
 - [CLI Reference](./docs/cli-reference.md)
+- [Benchmark Report](./docs/benchmarks.md)
 
 ## License
 
