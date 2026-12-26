@@ -8,7 +8,10 @@ use crate::proto::{VarInt, range_set::RangeSet};
 #[derive(Default, Debug)]
 pub(super) struct SendBuffer {
     /// Data queued by the application but not yet acknowledged. May or may not have been sent.
-    unacked_segments: VecDeque<Bytes>,
+    ///
+    /// Each segment has the stream offset of its first byte, so that data can be found without
+    /// walking the queue, which holds thousands of segments on a fast link with a long delay.
+    unacked_segments: VecDeque<(u64, Bytes)>,
     /// Total size of `unacked_segments`
     unacked_len: usize,
     /// Acknowledged bytes removed from the first segment's view but still held by its allocation
@@ -35,9 +38,10 @@ impl SendBuffer {
 
     /// Append application data to the end of the stream
     pub(super) fn write(&mut self, data: Bytes) {
+        let start = self.offset;
         self.unacked_len += data.len();
         self.offset += data.len() as u64;
-        self.unacked_segments.push_back(data);
+        self.unacked_segments.push_back((start, data));
     }
 
     /// Discard a range of acknowledged stream data
@@ -55,7 +59,7 @@ impl SendBuffer {
 
             self.unacked_len -= to_advance;
             while to_advance > 0 {
-                let front = self
+                let (start, front) = self
                     .unacked_segments
                     .front_mut()
                     .expect("Expected buffered data");
@@ -70,6 +74,7 @@ impl SendBuffer {
                     }
                 } else {
                     front.advance(to_advance);
+                    *start += to_advance as u64;
                     self.front_trimmed += to_advance;
                     to_advance = 0;
                 }
@@ -141,22 +146,19 @@ impl SendBuffer {
     /// should call the function again with an incremented start offset to
     /// retrieve more data.
     pub(super) fn get(&self, offsets: Range<u64>) -> &[u8] {
-        let base_offset = self.offset - self.unacked_len as u64;
+        let next = self
+            .unacked_segments
+            .partition_point(|&(start, _)| start <= offsets.start);
+        let Some((segment_start, segment)) = next
+            .checked_sub(1)
+            .and_then(|index| self.unacked_segments.get(index))
+        else {
+            return &[];
+        };
 
-        let mut segment_offset = base_offset;
-        for segment in self.unacked_segments.iter() {
-            if offsets.start >= segment_offset
-                && offsets.start < segment_offset + segment.len() as u64
-            {
-                let start = (offsets.start - segment_offset) as usize;
-                let end = (offsets.end - segment_offset) as usize;
-
-                return &segment[start..end.min(segment.len())];
-            }
-            segment_offset += segment.len() as u64;
-        }
-
-        &[]
+        let start = (offsets.start - segment_start) as usize;
+        let end = (offsets.end - segment_start) as usize;
+        segment.get(start..end.min(segment.len())).unwrap_or(&[])
     }
 
     /// Release abandoned data while preserving the final offset for RESET_STREAM
@@ -399,7 +401,7 @@ mod tests {
 
     fn aggregate_unacked(buf: &SendBuffer) -> Vec<u8> {
         let mut result = Vec::new();
-        for segment in buf.unacked_segments.iter() {
+        for (_, segment) in buf.unacked_segments.iter() {
             result.extend_from_slice(&segment[..]);
         }
         result

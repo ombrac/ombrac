@@ -1020,7 +1020,7 @@ impl State {
         let max_datagrams = self
             .socket
             .max_transmit_segments()
-            .min(MAX_TRANSMIT_SEGMENTS);
+            .min(MAX_TRANSMIT_BYTES / usize::from(self.inner.current_mtu()));
 
         loop {
             // Retry the last transmit, or get a new one.
@@ -1333,11 +1333,10 @@ pub enum SendDatagramError {
 ///
 /// This limits the amount of CPU resources consumed by datagram generation,
 /// and allows other tasks (like receiving ACKs) to run in between.
-const MAX_TRANSMIT_DATAGRAMS: usize = 20;
+const MAX_TRANSMIT_DATAGRAMS: usize = 64;
 
-/// The maximum amount of datagrams that are sent in a single transmit
+/// The most bytes that are sent in a single transmit
 ///
-/// This can be lower than the maximum platform capabilities, to avoid excessive
-/// memory allocations when calling `poll_transmit()`. Benchmarks have shown
-/// that numbers around 10 are a good compromise.
-const MAX_TRANSMIT_SEGMENTS: usize = 10;
+/// All segments of a transmit go through the kernel as one IP packet, which can't be larger than
+/// 64 KiB including its headers.
+const MAX_TRANSMIT_BYTES: usize = 65_535 - 48;
