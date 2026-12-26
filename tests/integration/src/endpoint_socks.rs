@@ -39,6 +39,10 @@ fn random_secret() -> Secret {
 /// Build a running ombrac tunnel + SOCKS5 proxy endpoint, returning the proxy
 /// listen address (clients speak SOCKS5 there).
 async fn build_socks_proxy() -> (SocketAddr, broadcast::Sender<()>) {
+    build_socks_proxy_with(false).await
+}
+
+async fn build_socks_proxy_with(fast_open: bool) -> (SocketAddr, broadcast::Sender<()>) {
     // 1. QUIC server on loopback (self-signed cert).
     let server_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let server_addr = server_udp.local_addr().unwrap();
@@ -70,7 +74,7 @@ async fn build_socks_proxy() -> (SocketAddr, broadcast::Sender<()>) {
     let proxy_shutdown_rx = shutdown_tx.subscribe();
     tokio::spawn(async move {
         let mut rx = proxy_shutdown_rx;
-        let server = SocksServer::new(tunnel_client);
+        let server = SocksServer::new(tunnel_client).fast_open(fast_open);
         let _ = server
             .run(proxy_listener, async move {
                 let _ = rx.recv().await;
@@ -121,6 +125,19 @@ async fn send_connect_ipv4(stream: &mut TcpStream, dst: SocketAddr) -> io::Resul
     let mut req = vec![SOCKS5_VERSION, CMD_CONNECT, 0x00, ATYP_IPV4];
     req.extend_from_slice(&v4.ip().octets());
     req.extend_from_slice(&v4.port().to_be_bytes());
+    stream.write_all(&req).await?;
+
+    read_reply_code(stream).await
+}
+
+/// Sends a CONNECT request for an IP address in the form of a domain, and reads
+/// the reply header. Returns the reply code (REP byte).
+async fn send_connect_domain(stream: &mut TcpStream, dst: SocketAddr) -> io::Result<u8> {
+    let domain = dst.ip().to_string();
+    let mut req = vec![SOCKS5_VERSION, CMD_CONNECT, 0x00, ATYP_DOMAIN];
+    req.push(domain.len() as u8);
+    req.extend_from_slice(domain.as_bytes());
+    req.extend_from_slice(&dst.port().to_be_bytes());
     stream.write_all(&req).await?;
 
     read_reply_code(stream).await
@@ -186,7 +203,13 @@ async fn socks_connect_domain_relays_to_echo() -> io::Result<()> {
     // the domain so the tunnel server resolves it deterministically to the
     // IPv4 echo server (avoiding "localhost" dual-stack ambiguity).
     let host = b"127.0.0.1";
-    let mut req = vec![SOCKS5_VERSION, CMD_CONNECT, 0x00, ATYP_DOMAIN, host.len() as u8];
+    let mut req = vec![
+        SOCKS5_VERSION,
+        CMD_CONNECT,
+        0x00,
+        ATYP_DOMAIN,
+        host.len() as u8,
+    ];
     req.extend_from_slice(host);
     req.extend_from_slice(&echo.port().to_be_bytes());
     client.write_all(&req).await?;
@@ -214,7 +237,10 @@ async fn socks_connect_refused_returns_error_reply() -> io::Result<()> {
     // Port 1 on loopback: nothing should be listening.
     let dead: SocketAddr = "127.0.0.1:1".parse().unwrap();
     let rep = send_connect_ipv4(&mut client, dead).await?;
-    assert_ne!(rep, 0x00, "expected a non-success reply for refused connect");
+    assert_ne!(
+        rep, 0x00,
+        "expected a non-success reply for refused connect"
+    );
 
     let _ = shutdown.send(());
     Ok(())
@@ -231,7 +257,10 @@ async fn socks_rejects_unsupported_method() -> io::Result<()> {
     let mut reply = [0u8; 2];
     client.read_exact(&mut reply).await?;
     assert_eq!(reply[0], SOCKS5_VERSION);
-    assert_eq!(reply[1], 0xFF, "server should reject with NO_ACCEPTABLE_METHOD");
+    assert_eq!(
+        reply[1], 0xFF,
+        "server should reject with NO_ACCEPTABLE_METHOD"
+    );
 
     let _ = shutdown.send(());
     Ok(())
@@ -246,7 +275,9 @@ async fn socks_bind_is_unsupported() -> io::Result<()> {
     negotiate_no_auth(&mut client).await?;
 
     let dst: SocketAddr = "127.0.0.1:9".parse().unwrap();
-    let SocketAddr::V4(v4) = dst else { unreachable!() };
+    let SocketAddr::V4(v4) = dst else {
+        unreachable!()
+    };
     let mut req = vec![SOCKS5_VERSION, CMD_BIND, 0x00, ATYP_IPV4];
     req.extend_from_slice(&v4.ip().octets());
     req.extend_from_slice(&v4.port().to_be_bytes());
@@ -281,7 +312,18 @@ async fn socks_udp_associate_relays_datagram() -> io::Result<()> {
     let mut control = TcpStream::connect(proxy_addr).await?;
     negotiate_no_auth(&mut control).await?;
     control
-        .write_all(&[SOCKS5_VERSION, CMD_ASSOCIATE, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0])
+        .write_all(&[
+            SOCKS5_VERSION,
+            CMD_ASSOCIATE,
+            0x00,
+            ATYP_IPV4,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ])
         .await?;
 
     // Reply carries the relay's bound address.
@@ -332,7 +374,18 @@ async fn socks_udp_oversized_datagram_keeps_association() -> io::Result<()> {
     let mut control = TcpStream::connect(proxy_addr).await?;
     negotiate_no_auth(&mut control).await?;
     control
-        .write_all(&[SOCKS5_VERSION, CMD_ASSOCIATE, 0x00, ATYP_IPV4, 0, 0, 0, 0, 0, 0])
+        .write_all(&[
+            SOCKS5_VERSION,
+            CMD_ASSOCIATE,
+            0x00,
+            ATYP_IPV4,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ])
         .await?;
     let mut reply = [0u8; 10];
     control.read_exact(&mut reply).await?;
@@ -357,6 +410,60 @@ async fn socks_udp_oversized_datagram_keeps_association() -> io::Result<()> {
     assert_eq!(&buf[..n], b"still-alive");
 
     drop(control);
+    let _ = shutdown.send(());
+    Ok(())
+}
+
+#[tokio::test]
+#[ntest::timeout(60000)]
+async fn socks_fast_open_resets_the_connection_when_connect_fails() -> io::Result<()> {
+    let (proxy, shutdown) = build_socks_proxy_with(true).await;
+    // An address that refuses connections
+    let refusing = TcpListener::bind("127.0.0.1:0").await?.local_addr()?;
+
+    // An application that has more than one address needs to know which works.
+    let mut stream = TcpStream::connect(proxy).await?;
+    negotiate_no_auth(&mut stream).await?;
+    assert_eq!(send_connect_ipv4(&mut stream, refusing).await?, 0x05);
+
+    let mut stream = TcpStream::connect(proxy).await?;
+    negotiate_no_auth(&mut stream).await?;
+    assert_eq!(send_connect_domain(&mut stream, refusing).await?, 0x00);
+    // Not the regular end of a connection
+    let error = stream.read(&mut [0; 1]).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+
+    let _ = shutdown.send(());
+    Ok(())
+}
+
+#[tokio::test]
+#[ntest::timeout(60000)]
+async fn socks_answer_arrives_after_the_client_has_closed_its_side() -> io::Result<()> {
+    let (proxy, shutdown) = build_socks_proxy_with(true).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await?;
+        let mut question = Vec::new();
+        stream.read_to_end(&mut question).await?;
+        // Long enough for a tunnel that gives up to be noticed
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stream.write_all(&vec![7; 300_000]).await?;
+        io::Result::Ok(question)
+    });
+
+    let mut stream = TcpStream::connect(proxy).await?;
+    negotiate_no_auth(&mut stream).await?;
+    assert_eq!(send_connect_domain(&mut stream, addr).await?, 0x00);
+    stream.write_all(b"question").await?;
+    stream.shutdown().await?;
+
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await?;
+    assert_eq!(server.await.unwrap()?, b"question");
+    assert!(answer == vec![7; 300_000]);
+
     let _ = shutdown.send(());
     Ok(())
 }

@@ -4,12 +4,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use futures::{SinkExt, StreamExt};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
-use tokio_util::codec::Framed;
 use tokio_util::sync::CancellationToken;
 #[cfg(feature = "tracing")]
 use tracing::Instrument;
@@ -18,7 +17,7 @@ use ombrac::metrics::Metrics;
 use ombrac::{codec, protocol};
 use ombrac_macros::{debug, info};
 use ombrac_transport::Connection;
-use ombrac_transport::io::{CopyBidirectionalStats, copy_bidirectional, is_clean_stream_close};
+use ombrac_transport::io::{RelayStats, is_clean_stream_close, relay};
 
 use crate::connection::dns;
 
@@ -82,15 +81,9 @@ impl<C: Connection> StreamTunnel<C> {
                             guard.reason = Some(e);
                         }
 
-                        // Record bytes from the bidirectional copy stats, if any
-                        if let Some(stats) = &guard.stats {
-                            let c = metrics.counters();
-                            c.bytes_rx.fetch_add(stats.b_to_a_bytes, Ordering::Relaxed);
-                            c.bytes_tx.fetch_add(
-                                stats.a_to_b_bytes + guard.initial_upstream_bytes,
-                                Ordering::Relaxed,
-                            );
-                        }
+                        let c = metrics.counters();
+                        c.bytes_rx.fetch_add(guard.stats.to_tunnel, Ordering::Relaxed);
+                        c.bytes_tx.fetch_add(guard.stats.from_tunnel, Ordering::Relaxed);
 
                         metrics
                             .counters()
@@ -115,10 +108,8 @@ impl<C: Connection> StreamTunnel<C> {
         guard: &mut StreamGuard,
         shutdown: CancellationToken,
     ) -> io::Result<()> {
-        let mut framed = Framed::new(&mut stream, codec::length_codec());
-
         // Step 1: Read the connection request from the client (with timeout)
-        let destination = Self::read_connect_message(&mut framed).await?;
+        let destination = Self::read_connect_message(&mut stream).await?;
         guard.destination = Some(destination.clone());
 
         // Step 2: Attempt to connect to the destination (with timeout)
@@ -126,7 +117,7 @@ impl<C: Connection> StreamTunnel<C> {
 
         // Step 3: Send connection response to client
         // This must happen before we proceed, so the client knows the connection status
-        Self::send_connect_response(&mut framed, &connect_result).await?;
+        Self::send_connect_response(&mut stream, &connect_result).await?;
 
         // Step 4: If connection failed, return error (client has already been notified)
         let mut tcp_stream = connect_result?;
@@ -134,26 +125,36 @@ impl<C: Connection> StreamTunnel<C> {
         // Step 5: Exchange data between client and destination
         // Note: This phase has no timeout as it's the normal data transfer phase
         // that can last for the entire lifetime of the TCP connection.
-        // Graceful shutdown is supported via tokio::select!
-        Self::exchange_data(framed, &mut tcp_stream, guard, shutdown).await
+        tokio::select! {
+            biased;
+            // Shutdown signal received, gracefully close the connection
+            _ = shutdown.cancelled() => Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "connection closed due to active closure"
+            )),
+            (stats, result) = relay(&mut tcp_stream, &mut stream) => {
+                guard.stats = stats;
+                if result.is_err() {
+                    // Reset the connection, or the destination would take what
+                    // it received for everything.
+                    let _ = tcp_stream.set_zero_linger();
+                }
+                result
+            }
+        }
     }
 
     /// Reads the connect message from the client.
     ///
     /// This function includes a timeout to prevent hanging on unresponsive clients.
-    async fn read_connect_message(
-        framed: &mut Framed<&mut C::Stream, codec::LengthDelimitedCodec>,
-    ) -> io::Result<protocol::Address> {
-        let payload = tokio::time::timeout(HANDSHAKE_TIMEOUT, framed.next())
+    async fn read_connect_message(stream: &mut C::Stream) -> io::Result<protocol::Address> {
+        let message = tokio::time::timeout(HANDSHAKE_TIMEOUT, codec::read_message(stream))
             .await
             .map_err(|_| {
                 io::Error::new(io::ErrorKind::TimedOut, "timeout reading connect message")
-            })?
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::UnexpectedEof, "stream closed unexpectedly")
             })??;
 
-        match protocol::decode(&payload)? {
+        match message {
             codec::ClientMessage::Connect(connect) => Ok(connect.address),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -194,7 +195,7 @@ impl<C: Connection> StreamTunnel<C> {
     ///
     /// This function sends either a success or error response based on the connection result.
     async fn send_connect_response(
-        framed: &mut Framed<&mut C::Stream, codec::LengthDelimitedCodec>,
+        stream: &mut C::Stream,
         connect_result: &io::Result<TcpStream>,
     ) -> io::Result<()> {
         let response = match connect_result {
@@ -215,58 +216,9 @@ impl<C: Connection> StreamTunnel<C> {
         };
 
         let response_message = codec::ServerMessage::ConnectResponse(response);
-        let encoded_response = protocol::encode(&response_message)?;
-        framed.send(encoded_response).await?;
-
-        Ok(())
-    }
-
-    /// Exchanges data between the client stream and the destination TCP stream.
-    ///
-    /// This function uses tokio::select! to listen for shutdown signals during
-    /// data exchange, allowing graceful shutdown of active connections.
-    async fn exchange_data(
-        framed: Framed<&mut C::Stream, codec::LengthDelimitedCodec>,
-        tcp_stream: &mut TcpStream,
-        guard: &mut StreamGuard,
-        shutdown: CancellationToken,
-    ) -> io::Result<()> {
-        // Extract any buffered data from the framed stream
-        let parts = framed.into_parts();
-        guard.initial_upstream_bytes = parts.read_buf.len() as u64;
-
-        // Write any buffered upstream data to the destination
-        if !parts.read_buf.is_empty() {
-            tcp_stream.write_all(&parts.read_buf).await?;
-        }
-
-        // Perform bidirectional data copying with graceful shutdown support
-        let mut stream_inner = parts.io;
-
-        // Use tokio::select! to listen for shutdown signal during data exchange
-        tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => {
-                // Shutdown signal received, gracefully close the connection
-                // Return a clean error to indicate shutdown
-                Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "connection closed due to active closure"
-                ))
-            }
-            result = copy_bidirectional(&mut stream_inner, tcp_stream) => {
-                match result {
-                    Ok(stats) => {
-                        guard.stats = Some(stats);
-                        Ok(())
-                    }
-                    Err((e, stats)) => {
-                        guard.stats = Some(stats);
-                        Err(e)
-                    }
-                }
-            }
-        }
+        stream
+            .write_all(&codec::encode_message(&response_message)?)
+            .await
     }
 }
 
@@ -306,29 +258,25 @@ async fn connect_any(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
 }
 
 pub(crate) struct StreamGuard {
-    // All five fields are read only by the Drop impl under the `tracing`
+    // All fields are read only by the Drop impl under the `tracing`
     // feature. Suppress dead_code rather than #[cfg]-gating the fields so the
     // default/construction path stays consistent across feature combinations.
     #[cfg_attr(not(feature = "tracing"), allow(dead_code))]
     created_at: Instant,
     #[cfg_attr(not(feature = "tracing"), allow(dead_code))]
-    initial_upstream_bytes: u64,
-    #[cfg_attr(not(feature = "tracing"), allow(dead_code))]
     destination: Option<protocol::Address>,
     #[cfg_attr(not(feature = "tracing"), allow(dead_code))]
     reason: Option<io::Error>,
-    #[cfg_attr(not(feature = "tracing"), allow(dead_code))]
-    stats: Option<CopyBidirectionalStats>,
+    stats: RelayStats,
 }
 
 impl Default for StreamGuard {
     fn default() -> Self {
         Self {
             created_at: Instant::now(),
-            initial_upstream_bytes: 0,
             destination: None,
             reason: None,
-            stats: None,
+            stats: RelayStats::default(),
         }
     }
 }
@@ -337,11 +285,7 @@ impl Drop for StreamGuard {
     fn drop(&mut self) {
         #[cfg(feature = "tracing")]
         {
-            let (up, down) = self
-                .stats
-                .as_ref()
-                .map(|s| (s.a_to_b_bytes, s.b_to_a_bytes))
-                .unwrap_or_default();
+            let (up, down) = (self.stats.from_tunnel, self.stats.to_tunnel);
 
             let reason = DisconnectReason(&self.reason);
             let dest = self
@@ -349,7 +293,6 @@ impl Drop for StreamGuard {
                 .as_ref()
                 .map(|a| a.to_string())
                 .unwrap_or_else(|| "unknown".to_string());
-            let up = up + self.initial_upstream_bytes;
             let duration = self.created_at.elapsed().as_millis();
 
             // Clean peer closes are expected; log at debug to reduce noise.

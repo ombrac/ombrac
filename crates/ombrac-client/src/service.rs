@@ -11,6 +11,7 @@ use ombrac_transport::quic::TransportConfig as QuicTransportConfig;
 use ombrac_transport::quic::client::Client as QuicClient;
 use ombrac_transport::quic::client::Config as QuicConfig;
 use ombrac_transport::quic::error::Error as QuicError;
+use ombrac_transport::worker::Worker;
 
 use crate::client::Client;
 use crate::config::{ServiceConfig, TlsMode};
@@ -77,10 +78,13 @@ macro_rules! require_config {
 /// # Ok(())
 /// # }
 /// ```
+///
+/// The client runs on a thread of its own, which ends when this is dropped.
 pub struct OmbracClient {
     client: Arc<Client<QuicClient, QuicConnection>>,
     handles: Vec<JoinHandle<()>>,
     shutdown_tx: broadcast::Sender<()>,
+    worker: Worker,
 }
 
 impl OmbracClient {
@@ -101,6 +105,25 @@ impl OmbracClient {
     /// A configured `OmbracClient` instance ready to use, or an error
     /// if configuration is invalid or client setup fails.
     pub async fn build(config: Arc<ServiceConfig>) -> Result<Self> {
+        let (shutdown_tx, _) = broadcast::channel(1);
+        let worker = Worker::spawn("ombrac-client")?;
+        let (client, handles) = worker
+            .run(Self::start(config, shutdown_tx.clone()))
+            .await??;
+
+        Ok(OmbracClient {
+            client,
+            handles,
+            shutdown_tx,
+            worker,
+        })
+    }
+
+    /// Connects and starts the endpoints, on the runtime this is called from.
+    async fn start(
+        config: Arc<ServiceConfig>,
+        shutdown_tx: broadcast::Sender<()>,
+    ) -> Result<(Arc<Client<QuicClient, QuicConnection>>, Vec<JoinHandle<()>>)> {
         // Build QUIC client from config
         let transport = quic_client_from_config(&config).await?;
 
@@ -118,7 +141,6 @@ impl OmbracClient {
         );
 
         let mut _handles = Vec::new();
-        let (shutdown_tx, _) = broadcast::channel(1);
 
         // Start HTTP endpoint if configured
         #[cfg(feature = "endpoint-http")]
@@ -170,11 +192,10 @@ impl OmbracClient {
             ));
         }
 
-        Ok(OmbracClient {
-            client,
-            handles: _handles,
-            shutdown_tx,
-        })
+        // Only the endpoints use this.
+        drop(shutdown_tx);
+
+        Ok((client, _handles))
     }
 
     /// Rebind the transport to a new socket to ensure a clean state for reconnection.
@@ -225,6 +246,9 @@ impl OmbracClient {
                 error!("task failed to shut down cleanly: {:?}", _err);
             }
         }
+
+        let client = self.client;
+        let _ = self.worker.run(async move { client.close().await }).await;
     }
 
     #[cfg(any(
@@ -257,6 +281,7 @@ impl OmbracClient {
         info!("starting http/https endpoint, listening on {bind_addr}");
 
         HttpServer::new(ombrac)
+            .fast_open(config.endpoint.fast_open.unwrap_or(true))
             .accept_loop(socket, async {
                 let _ = shutdown_rx.recv().await;
             })
@@ -278,6 +303,7 @@ impl OmbracClient {
         info!("starting socks endpoint, listening on {bind_addr}");
 
         SocksServer::new(ombrac)
+            .fast_open(config.endpoint.fast_open.unwrap_or(true))
             .run(socket, async {
                 let _ = shutdown_rx.recv().await;
             })
@@ -289,6 +315,22 @@ impl OmbracClient {
     async fn endpoint_tun_accept_loop(
         config: Arc<ServiceConfig>,
         ombrac: Arc<Client<QuicClient, QuicConnection>>,
+        shutdown_rx: broadcast::Receiver<()>,
+    ) -> Result<()> {
+        // The TCP/IP stack of the endpoint takes more time than the tunnel, so
+        // it gets a thread of its own. The relays stay with the connection.
+        let relays = tokio::runtime::Handle::current();
+        let thread = Worker::spawn("ombrac-tun")?;
+        thread
+            .run(Self::run_tun_endpoint(config, ombrac, relays, shutdown_rx))
+            .await?
+    }
+
+    #[cfg(feature = "endpoint-tun")]
+    async fn run_tun_endpoint(
+        config: Arc<ServiceConfig>,
+        ombrac: Arc<Client<QuicClient, QuicConnection>>,
+        relays: tokio::runtime::Handle,
         mut shutdown_rx: broadcast::Receiver<()>,
     ) -> Result<()> {
         use crate::endpoint::tun::{AsyncDevice, DEFAULT_MTU, Tun, TunConfig};
@@ -369,7 +411,7 @@ impl OmbracClient {
             tun_config.disable_udp_443 = value;
         };
 
-        let tun = Tun::new(tun_config.into(), ombrac);
+        let tun = Tun::new(tun_config.into(), ombrac).relays_on(relays);
         let shutdown_signal = async {
             let _ = shutdown_rx.recv().await;
         };
@@ -440,24 +482,12 @@ async fn quic_client_from_config(config: &ServiceConfig) -> io::Result<QuicClien
             quic_config.client_cert_key_paths = Some((client_cert, client_key));
         }
         TlsMode::Insecure => {
-            warn!(
-                "================================================================"
-            );
-            warn!(
-                "TLS IS IN INSECURE MODE — SERVER CERTIFICATE VERIFICATION DISABLED."
-            );
-            warn!(
-                "Traffic is encrypted, but the server identity is NOT validated."
-            );
-            warn!(
-                "An attacker on the network path can impersonate the server."
-            );
-            warn!(
-                "Use this mode only for local development and CI."
-            );
-            warn!(
-                "================================================================"
-            );
+            warn!("================================================================");
+            warn!("TLS IS IN INSECURE MODE — SERVER CERTIFICATE VERIFICATION DISABLED.");
+            warn!("Traffic is encrypted, but the server identity is NOT validated.");
+            warn!("An attacker on the network path can impersonate the server.");
+            warn!("Use this mode only for local development and CI.");
+            warn!("================================================================");
             quic_config.skip_server_verification = true;
         }
     }

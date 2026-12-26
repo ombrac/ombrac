@@ -9,6 +9,7 @@ use dashmap::{DashMap, Entry};
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
 use ipnet::Ipv4Net;
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tun_rs::async_framed::{BytesCodec, DeviceFramed};
@@ -20,6 +21,7 @@ use ombrac_netstack::{
     tcp::{TcpConnection, TcpStream},
     udp::{SplitWrite, UdpPacket, UdpTunnel},
 };
+use ombrac_transport::io::relay;
 use ombrac_transport::quic::Connection as QuicConnection;
 use ombrac_transport::quic::client::Client as QuicClient;
 
@@ -208,6 +210,8 @@ pub struct Tun {
     config: Arc<TunConfig>,
     client: Arc<Client<QuicClient, QuicConnection>>,
     fakedns: Arc<FakeDns>,
+    /// The runtime of the relays, if not the one that runs the TCP/IP stack.
+    relays: Option<Handle>,
 }
 
 impl Clone for Tun {
@@ -216,6 +220,7 @@ impl Clone for Tun {
             config: self.config.clone(),
             client: self.client.clone(),
             fakedns: self.fakedns.clone(),
+            relays: self.relays.clone(),
         }
     }
 }
@@ -226,7 +231,22 @@ impl Tun {
             fakedns: Arc::new(FakeDns::new(config.fakedns_cidr)),
             config,
             client,
+            relays: None,
         }
+    }
+
+    /// Relays on another runtime than the one that runs the TCP/IP stack. It
+    /// should be the one with the QUIC connection.
+    pub fn relays_on(mut self, runtime: Handle) -> Self {
+        self.relays = Some(runtime);
+        self
+    }
+
+    fn spawn_relay(&self, relay: impl Future<Output = ()> + Send + 'static) {
+        match &self.relays {
+            Some(runtime) => runtime.spawn(relay),
+            None => tokio::spawn(relay),
+        };
     }
 
     pub async fn accept_loop(
@@ -355,7 +375,7 @@ impl Tun {
                     };
 
                     let tun_instance = self.clone();
-                    tokio::spawn(async move {
+                    self.spawn_relay(async move {
                         let remote_addr = stream.remote_addr();
                         if let Err(err) = tun_instance.relay_tcp_stream(stream).await {
                             error!(
@@ -398,26 +418,29 @@ impl Tun {
             )));
         }
 
-        let mut remote_stream = self.client.open_bidirectional(target_addr.clone()).await?;
+        // The application believes that it is connected already, so there is
+        // nothing to gain from waiting for the server.
+        let mut remote_stream = self.client.open_early(target_addr.clone()).await?;
 
-        match ombrac_transport::io::copy_bidirectional(&mut stream, &mut remote_stream).await {
-            Ok(stats) => {
+        let (stats, result) = relay(&mut stream, &mut remote_stream).await;
+        match result {
+            Ok(()) => {
                 info!(
                     src_addr = %local_addr,
                     fake_addr = %fake_remote_addr,
                     dst_addr = %target_addr,
-                    send = stats.a_to_b_bytes,
-                    recv = stats.b_to_a_bytes,
+                    send = stats.to_tunnel,
+                    recv = stats.from_tunnel,
                     "tcp connect"
                 );
             }
-            Err((err, stats)) => {
+            Err(err) => {
                 error!(
                     src_addr = %local_addr,
                     fake_addr = %fake_remote_addr,
                     dst_addr = %target_addr,
-                    send = stats.a_to_b_bytes,
-                    recv = stats.b_to_a_bytes,
+                    send = stats.to_tunnel,
+                    recv = stats.from_tunnel,
                     error = %err,
                     "tcp connect"
                 );
@@ -549,7 +572,7 @@ impl Tun {
                 entry.insert(sender);
 
                 #[cfg(feature = "datagram")]
-                tokio::spawn(self.clone().relay_udp_flow(
+                self.spawn_relay(self.clone().relay_udp_flow(
                     receiver,
                     writer,
                     active_sessions.clone(),

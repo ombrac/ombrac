@@ -125,7 +125,8 @@ pub unsafe extern "C" fn ombrac_server_service_startup(config_json: *const c_cha
         #[cfg(feature = "tracing")]
         crate::logging::init_for_ffi(&service_config.logging);
 
-        let runtime = match Builder::new_multi_thread().enable_all().build() {
+        // Only drives the calls in this file. The server runs on threads of its own.
+        let runtime = match Builder::new_current_thread().enable_all().build() {
             Ok(rt) => rt,
             Err(_e) => {
                 #[cfg(feature = "tracing")]

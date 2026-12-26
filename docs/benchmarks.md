@@ -1,6 +1,6 @@
 # Benchmark Report
 
-How fast ombrac is next to Hysteria 2, TUIC and shadowsocks, and next to its last release. Measured on 26 December 2026 with 987 runs, mostly over five networks: a LAN and four emulated links. No run failed.
+How fast ombrac is next to Hysteria 2, TUIC and shadowsocks, and next to its last release. Measured on 26 December 2026 with 684 runs, mostly over five networks: a LAN and four emulated links. None of them failed.
 
 > **Read this first.** Everything ran on one 4-core cloud VM, with the client, the server, the load generator and the network emulator competing for the same cores. The numbers show how the tunnels compare on this machine. They do not predict the speed of a real connection, and nothing here was measured on the Internet.
 
@@ -8,19 +8,19 @@ How fast ombrac is next to Hysteria 2, TUIC and shadowsocks, and next to its las
 
 **Where ombrac does well**
 
-- **One download over a long link.** At 150 ms and 0.1% loss it reaches 231 Mbit/s. Hysteria 2 reaches 207, TUIC 166.
-- **Many downloads over a long link.** With 16 downloads on the same link it fills it at 937 Mbit/s. Hysteria 2 reaches 649, TUIC 510.
-- **UDP.** It loses no more packets than the link does. Hysteria 2 and TUIC lose more, and have a longer tail.
-- **CPU on lossy links.** At 200 ms and 1% loss, the server uses 15 s per GB for one download. Hysteria 2 uses 24, TUIC 25.
-- **Since v0.7.13.** One download is 3 to 5 times as fast on *Region*, *Ocean* and *Congested*, and 1.7 times on the LAN.
+- **One download over a long link.** At 150 ms and 0.1% loss it fills the 1 Gbit/s link with 953 Mbit/s. Hysteria 2 reaches 216, TUIC 172.
+- **The start of a download.** In the first two seconds on that link it carries 341 Mbit/s on average, against 68 and 60.
+- **LAN.** One download reaches 8.7 Gbit/s, 2.5 times as much as Hysteria 2 and TUIC, with less than a third of the CPU time per GB.
+- **New connections to a domain need one round trip**, like TUIC. Hysteria 2 and shadowsocks need two.
+- **Response time on a busy link.** On three of the four emulated links, a round trip through ombrac takes hardly longer while downloads run than on an idle connection. On *Mobile* it takes longer, but less than through the other tunnels.
+- **UDP.** It loses no more packets than the link does. Hysteria 2 and TUIC lose more on long links, and have a longer tail.
 
 **Where it does not**
 
-- **shadowsocks is far faster on a LAN**: 8,523 Mbit/s against 2,775 for one download, with a quarter of the server CPU. It uses the TCP stack of the kernel, while QUIC runs in the process itself. On long links it also keeps up, once the kernel is [set up for it](#tcp-needs-a-larger-send-buffer).
-- **Memory.** The server peaks at 54 to 98 MiB while downloading. v0.7.13 needed 12 to 44, Hysteria 2 25 to 75.
-- **Response time on a busy LAN.** A round trip takes 6.1 ms while downloads run, against 1.7 ms for Hysteria 2.
-- **New connections need two round trips**, like Hysteria 2 and shadowsocks. TUIC needs one.
-- **Links with a short queue.** There ombrac pushes ordinary TCP traffic aside almost completely. So do the other tunnels with BBR, to a slightly lesser degree.
+- **shadowsocks is faster on a LAN**, 1.7 times for one download and 3.2 times for 16. It uses the TCP stack of the kernel, while QUIC runs in the process itself.
+- **Response time on a busy LAN.** A round trip takes 2.5 ms while downloads run, against 1.2 ms for Hysteria 2, which carries less than half as much meanwhile.
+- **Memory on long links.** What is on its way has to be kept, and ombrac has more on its way: up to 68 MiB on *Ocean* for one download, where Hysteria 2 needs 43. Everywhere else it needs less than the other QUIC tunnels.
+- **Links with a short queue.** There ombrac still pushes ordinary TCP traffic aside, although less than the others.
 
 ![Download speed of each tunnel on three networks](./benchmark-downloads.svg)
 
@@ -30,17 +30,16 @@ How fast ombrac is next to Hysteria 2, TUIC and shadowsocks, and next to its las
 
 | Name | Version | Notes |
 |---|---|---|
-| ombrac | `main` at `077bb47` | Default settings, SOCKS5, static musl build like the release |
-| ombrac v0.7.13 | Release binary | The last release when this was measured |
+| ombrac | Commit `d2b7066`, and `7f6e8af` for TUN | Default settings, SOCKS5 |
+| ombrac v0.8.0 | `1f36702` | The last release. Differs from it only in the version number |
 | Hysteria 2 | 2.13.0 | No bandwidth set, so it uses BBR and not Brutal |
 | TUIC | sing-box 1.14.11 | With BBR. The default is Cubic, see below |
 | shadowsocks | shadowsocks-rust 1.25.0 | `2022-blake3-aes-128-gcm` over TCP |
-| Bare QUIC | quinn, as used by ombrac | No SOCKS5 and no proxy. The gap to ombrac is the cost of ombrac itself |
 | No tunnel | Linux TCP or UDP | The baseline |
 
-Plain TCP and shadowsocks use the congestion control of the kernel, which was BBR here.
+Both versions of ombrac were built with the same compiler for `x86_64-unknown-linux-gnu`. Plain TCP and shadowsocks use the congestion control of the kernel, which was BBR here.
 
-TUIC with its default Cubic was run twice. It matches BBR on links without loss, but stays at 11 Mbit/s or less on every link with loss. The tables below show TUIC with BBR.
+TUIC with its default Cubic was only measured for the last report. It matched BBR on links without loss, but stayed at 11 Mbit/s or less on every link with loss.
 
 | Network | Round trip | Loss each way | Rate |
 |---|---|---|---|
@@ -54,152 +53,192 @@ Packets wait at most 100 ms for the link and are dropped after that.
 
 ## Throughput
 
-Mbit/s, median of 5 runs of 8 seconds, after 4 seconds of warm-up. On the LAN, runs of the same tunnel differ by up to a half, and those of v0.7.13 by a factor of two. Part of that is the VM, which changed in speed over the hours. Small differences mean nothing there.
+Mbit/s, median of 3 runs of 6 seconds, after 4 seconds of warm-up. On the LAN, runs of the same tunnel differ by up to 15%, partly because the VM changes in speed. Smaller differences mean nothing there.
 
 **One download**
 
 | | LAN | Region | Ocean | Congested | Mobile |
 |---|--:|--:|--:|--:|--:|
-| **ombrac** | 2,775 | 955 | 231 | 118 | 46 |
-| ombrac v0.7.13 | 1,664 | 297 | 43 | 24 | 40 |
-| Hysteria 2 | 2,731 | 932 | 207 | 105 | 46 |
-| TUIC | 2,775 | 921 | 166 | 92 | 46 |
-| shadowsocks | 8,523 | 749 | 98 | 61 | 47 |
-| Bare QUIC | 2,836 | 954 | 228 | 118 | 47 |
-| No tunnel | 12,723 | 713 | 100 | 57 | 46 |
+| **ombrac** | 8,731 | 956 | 953 | 190 | 47 |
+| ombrac v0.8.0 | 4,023 | 958 | 233 | 115 | 44 |
+| Hysteria 2 | 3,417 | 962 | 216 | 100 | 48 |
+| TUIC | 3,570 | 963 | 172 | 91 | 49 |
+| shadowsocks | 14,637 | 742 | 109 | 60 | 48 |
+| No tunnel | 38,670 | 736 | 109 | 58 | 48 |
 
 **16 downloads at once**
 
 | | LAN | Region | Ocean | Congested | Mobile |
 |---|--:|--:|--:|--:|--:|
-| **ombrac** | 3,590 | 951 | 937 | 187 | 46 |
-| ombrac v0.7.13 | 2,538 | 921 | 528 | 180 | 46 |
-| Hysteria 2 | 2,619 | 934 | 649 | 152 | 47 |
-| TUIC | 2,529 | 934 | 510 | 160 | 46 |
-| shadowsocks | 14,942 | 938 | 945 | 203 | 48 |
-| Bare QUIC | 3,995 | 950 | 938 | 184 | 47 |
-| No tunnel | 54,030 | 939 | 945 | 200 | 47 |
+| **ombrac** | 8,051 | 957 | 952 | 190 | 48 |
+| ombrac v0.8.0 | 5,186 | 959 | 958 | 188 | 47 |
+| Hysteria 2 | 3,290 | 964 | 677 | 150 | 48 |
+| TUIC | 3,126 | 964 | 550 | 162 | 48 |
+| shadowsocks | 25,431 | 965 | 953 | 196 | 48 |
+| No tunnel | 93,866 | 965 | 964 | 192 | 48 |
+
+**100 downloads at once**
+
+| | LAN | Ocean |
+|---|--:|--:|
+| **ombrac** | 7,182 | 947 |
+| ombrac v0.8.0 | 4,171 | 956 |
+| Hysteria 2 | 2,809 | 795 |
+| TUIC | 2,658 | 602 |
+| shadowsocks | 24,285 | 303 |
+| No tunnel | 95,540 | 898 |
 
 **One upload**
 
 | | LAN | Region | Ocean | Congested | Mobile |
 |---|--:|--:|--:|--:|--:|
-| **ombrac** | 2,896 | 954 | 230 | 113 | 47 |
-| ombrac v0.7.13 | 1,859 | 299 | 46 | 23 | 39 |
-| Hysteria 2 | 2,610 | 926 | 210 | 104 | 46 |
-| TUIC | 2,821 | 912 | 166 | 91 | 46 |
-| shadowsocks | 7,053 | 753 | 106 | 60 | 45 |
-| Bare QUIC | 2,875 | 953 | 231 | 118 | 47 |
-| No tunnel | 14,070 | 731 | 106 | 55 | 46 |
+| **ombrac** | 8,786 | 952 | 951 | 189 | 48 |
+| ombrac v0.8.0 | 4,051 | 962 | 230 | 109 | 47 |
+| Hysteria 2 | 3,236 | 962 | 211 | 102 | 48 |
+| TUIC | 3,422 | 956 | 164 | 91 | 48 |
+| shadowsocks | 12,764 | 740 | 106 | 57 | 48 |
+| No tunnel | 28,962 | 735 | 108 | 62 | 48 |
 
-**100 downloads at once** (3 runs)
+- On *Region* and *Ocean*, everything from about 930 Mbit/s is a full link. The differences above that are only protocol overhead, or data that was still in a queue when the measurement began.
+- ombrac fills every emulated link with a single stream. That is what most of the changes since v0.8.0 were made for.
 
-| | LAN | Ocean |
-|---|--:|--:|
-| **ombrac** | 3,075 | 937 |
-| ombrac v0.7.13 | 2,091 | 530 |
-| Hysteria 2 | 1,974 | 735 |
-| TUIC | 1,919 | 563 |
-| shadowsocks | 13,254 | 940 |
-| Bare QUIC | 3,697 | 950 |
-| No tunnel | 57,788 | 946 |
+**The first two seconds of one download**
 
-- On *Region*, everything from about 930 Mbit/s is a full link. The differences above that are only protocol overhead.
-- For one download on *Congested*, the ranges of ombrac (108–123) and Hysteria 2 (97–110) overlap a little. On *Ocean* they do not.
-- Outside the LAN, ombrac is as fast as bare QUIC. What limits it there is the transport, not the proxy.
+| | LAN | Region | Ocean | Congested | Mobile |
+|---|--:|--:|--:|--:|--:|
+| **ombrac** | 8,550 | 897 | 341 | 47 | 41 |
+| ombrac v0.8.0 | 3,944 | 874 | 111 | 40 | 40 |
+| Hysteria 2 | 3,408 | 843 | 68 | 13 | 30 |
+| TUIC | 3,785 | 851 | 60 | 14 | 35 |
+| shadowsocks | 14,214 | 641 | 33 | 3 | 30 |
+| No tunnel | 42,571 | 636 | 32 | 3 | 26 |
+
+This is what counts for a web page or a short file, as few of them take longer. The time includes opening the connection through the tunnel.
 
 ### TCP needs a larger send buffer
 
-For one download, plain TCP and shadowsocks are slower than ombrac on links with delay. That is not a limit of TCP. By default, Linux holds at most 4 MiB of unsent and unacknowledged data per TCP connection, which is too little for a long link. We raised `net.ipv4.tcp_wmem` to 64 MiB and ran both again, twice, on *Region* and *Ocean*:
+For one download, plain TCP and shadowsocks are slower than ombrac on links with delay. That is not a limit of TCP. By default, Linux holds at most 4 MiB of unsent and unacknowledged data per TCP connection, which is too little for a long link. For the last report we raised `net.ipv4.tcp_wmem` to 64 MiB, and one download through shadowsocks went from 749 to 935 Mbit/s on *Region* and from 98 to 432 on *Ocean*.
 
-| One download, Mbit/s | Region | Ocean |
-|---|--:|--:|
-| shadowsocks | 749 → 935 | 98 → 432 |
-| No tunnel | 713 → 936 | 100 → 427 |
-| ombrac, for comparison | 955 | 231 |
-
-With this setting, shadowsocks is nearly twice as fast as ombrac on *Ocean*. ombrac needs no such setting for the speeds in this report, except for the UDP receive buffer described in the [configuration reference](./configuration.md#udp-receive-buffer). This machine already allowed the full 4 MiB for it.
+ombrac needs no such setting for the speeds in this report, except for the UDP receive buffer described in the [configuration reference](./configuration.md#udp-receive-buffer). This machine already allowed the full 4 MiB for it.
 
 ## CPU
 
-Seconds of CPU time on the server per GB transferred. Less is better.
+Seconds of CPU time per GB transferred. Less is better.
+
+**Server**
 
 | | LAN | Region | Ocean | Congested | Mobile |
 |---|--:|--:|--:|--:|--:|
-| **One download** | | | | | |
-| ombrac | 3.9 | 4.9 | 12.2 | 14.9 | 12.1 |
-| ombrac v0.7.13 | 4.7 | 11.4 | 16.1 | 20.3 | 15.0 |
-| Hysteria 2 | 3.8 | 7.7 | 10.1 | 23.6 | 35.3 |
-| TUIC | 3.7 | 5.7 | 11.2 | 24.9 | 35.5 |
-| shadowsocks | 0.9 | 1.4 | 0.9 | 0.9 | 0.8 |
-| **16 downloads** | | | | | |
-| ombrac | 2.5 | 6.3 | 7.5 | 22.0 | 16.4 |
-| ombrac v0.7.13 | 3.7 | 7.1 | 11.2 | 22.7 | 30.0 |
-| Hysteria 2 | 3.7 | 7.0 | 6.4 | 27.1 | 29.8 |
-| TUIC | 3.6 | 6.9 | 7.4 | 26.2 | 32.2 |
-| shadowsocks | 0.9 | 0.9 | 1.0 | 1.0 | 1.2 |
+| **One download** |  |  |  |  |  |
+| ombrac | 0.9 | 2.2 | 2.5 | 6.1 | 5.6 |
+| ombrac v0.8.0 | 2.7 | 3.7 | 8.9 | 8.2 | 8.4 |
+| Hysteria 2 | 3.0 | 6.5 | 6.9 | 16.7 | 21.3 |
+| TUIC | 2.8 | 4.3 | 8.2 | 16.8 | 21.6 |
+| shadowsocks | 0.5 | 0.6 | 0.5 | 0.5 | 0.5 |
+| **16 downloads** |  |  |  |  |  |
+| ombrac | 1.0 | 2.3 | 2.6 | 6.1 | 5.8 |
+| ombrac v0.8.0 | 1.8 | 5.3 | 6.4 | 16.5 | 11.0 |
+| Hysteria 2 | 2.8 | 5.7 | 5.1 | 19.9 | 20.5 |
+| TUIC | 2.8 | 5.7 | 5.7 | 19.2 | 22.0 |
+| shadowsocks | 0.5 | 0.5 | 0.5 | 0.7 | 0.9 |
 
-On *Ocean*, ombrac uses about a fifth more server CPU per GB than Hysteria 2. The client of ombrac uses less CPU than those of Hysteria 2 and TUIC for downloads on every network.
+**Client**
+
+| | LAN | Region | Ocean | Congested | Mobile |
+|---|--:|--:|--:|--:|--:|
+| **One download** |  |  |  |  |  |
+| ombrac | 0.9 | 2.5 | 2.6 | 5.9 | 6.3 |
+| ombrac v0.8.0 | 1.6 | 2.7 | 4.0 | 7.6 | 8.9 |
+| Hysteria 2 | 3.1 | 5.3 | 6.5 | 18.4 | 14.6 |
+| TUIC | 2.9 | 5.3 | 7.0 | 19.1 | 14.4 |
+| shadowsocks | 0.5 | 1.7 | 1.4 | 1.2 | 1.1 |
+| **16 downloads** |  |  |  |  |  |
+| ombrac | 1.0 | 3.0 | 2.9 | 6.6 | 7.7 |
+| ombrac v0.8.0 | 1.9 | 6.1 | 3.9 | 10.9 | 14.1 |
+| Hysteria 2 | 4.0 | 7.9 | 8.0 | 20.8 | 18.8 |
+| TUIC | 4.2 | 8.1 | 8.1 | 20.9 | 19.3 |
+| shadowsocks | 0.5 | 3.0 | 1.6 | 1.4 | 2.3 |
+
+Each connection stays on one thread of the server. That saves most of the time that threads spend on waking each other, but a single client can't use more than one core for the tunnel, or a little more with the work of the kernel.
 
 ## Memory
 
-Peak resident memory of the server in MiB. "Idle" is with one connected client, before any load.
+Peak resident memory in MiB. "Idle" is with one connected client, before any load.
+
+**Server**
 
 | | Idle | LAN | Region | Ocean | Congested | Mobile |
 |---|--:|--:|--:|--:|--:|--:|
-| **One download** | | | | | | |
-| ombrac | 24 | 62 | 64 | 64 | 60 | 54 |
-| ombrac v0.7.13 | 10 | 12 | 12 | 13 | 12 | 12 |
-| Hysteria 2 | 20 | 25 | 44 | 44 | 43 | 25 |
-| TUIC | 51 | 57 | 72 | 70 | 69 | 56 |
-| shadowsocks | 8 | 9 | 9 | 9 | 9 | 9 |
-| **16 downloads** | | | | | | |
-| ombrac | 24 | 86 | 88 | 88 | 98 | 72 |
-| ombrac v0.7.13 | 10 | 29 | 34 | 30 | 44 | 31 |
-| Hysteria 2 | 20 | 28 | 47 | 75 | 48 | 27 |
-| TUIC | 51 | 61 | 80 | 96 | 83 | 60 |
-| shadowsocks | 8 | 11 | 11 | 11 | 11 | 11 |
+| **One download** |  |  |  |  |  |  |
+| ombrac | 13 | 16 | 22 | 57 | 28 | 15 |
+| ombrac v0.8.0 | 13 | 33 | 34 | 34 | 32 | 28 |
+| Hysteria 2 | 20 | 25 | 43 | 43 | 39 | 25 |
+| TUIC | 50 | 57 | 72 | 68 | 66 | 56 |
+| shadowsocks | 9 | 9 | 9 | 9 | 9 | 9 |
+| **16 downloads** |  |  |  |  |  |  |
+| ombrac | 13 | 18 | 23 | 58 | 28 | 17 |
+| ombrac v0.8.0 | 13 | 54 | 44 | 56 | 61 | 38 |
+| Hysteria 2 | 20 | 29 | 46 | 75 | 45 | 27 |
+| TUIC | 51 | 62 | 79 | 96 | 82 | 59 |
+| shadowsocks | 8 | 11 | 11 | 11 | 12 | 12 |
 
-Larger flow-control windows are one reason why ombrac needs more than v0.7.13. They can be [lowered](./configuration.md#flow-control-windows) on servers with little memory, at the cost of speed over long links.
+**Client**
+
+| | Idle | LAN | Region | Ocean | Congested | Mobile |
+|---|--:|--:|--:|--:|--:|--:|
+| **One download** |  |  |  |  |  |  |
+| ombrac | 13 | 18 | 13 | 68 | 30 | 15 |
+| ombrac v0.8.0 | 13 | 19 | 14 | 30 | 35 | 16 |
+| Hysteria 2 | 19 | 26 | 25 | 41 | 38 | 26 |
+| TUIC | 51 | 59 | 56 | 66 | 66 | 58 |
+| shadowsocks | 9 | 9 | 9 | 9 | 10 | 9 |
+| **16 downloads** |  |  |  |  |  |  |
+| ombrac | 13 | 17 | 13 | 61 | 27 | 14 |
+| ombrac v0.8.0 | 13 | 30 | 14 | 34 | 42 | 16 |
+| Hysteria 2 | 19 | 30 | 25 | 47 | 39 | 25 |
+| TUIC | 50 | 62 | 57 | 73 | 78 | 59 |
+| shadowsocks | 10 | 12 | 12 | 12 | 12 | 12 |
+
+The sender keeps data until it is acknowledged, and the receiver keeps what arrives after a lost packet. At 1 Gbit/s and 150 ms that is about 20 MB on each side in any case, and more while the speed is still rising. The [flow-control windows](./configuration.md#flow-control-windows) limit it.
 
 ## Latency
 
-**Time to the first byte on a new connection**, median in ms, 3 runs.
+**Time to the first byte on a new connection**, median in ms, 1 run.
 
 | | LAN | Region | Ocean | Congested | Mobile |
 |---|--:|--:|--:|--:|--:|
-| **ombrac** | 1.07 | 62 | 302 | 402 | 142 |
-| ombrac v0.7.13 | 1.24 | 63 | 303 | 403 | 142 |
-| Hysteria 2 | 1.48 | 63 | 303 | 403 | 141 |
-| TUIC | 1.22 | 32 | 152 | 202 | 72 |
-| shadowsocks | 0.84 | 62 | 302 | 402 | 139 |
-| No tunnel | 0.14 | 62 | 302 | 402 | 141 |
+| **ombrac** | 0.36 | 31 | 151 | 201 | 74 |
+| ombrac v0.8.0 | 0.69 | 62 | 302 | 402 | 139 |
+| Hysteria 2 | 0.99 | 62 | 302 | 402 | 138 |
+| TUIC | 0.78 | 31 | 152 | 201 | 71 |
+| shadowsocks | 0.59 | 61 | 302 | 402 | 140 |
+| No tunnel | 0.09 | 61 | 301 | 401 | 140 |
 
-ombrac waits until the server confirms that it reached the target, so applications learn about a failed connection right away. TUIC does not wait and saves a round trip.
+ombrac and TUIC tell the application that it is connected before the server has reached the target. ombrac does so only when the target is a domain, as it was here, and an application learns about a failure when the connection is reset. This can be [switched off](./configuration.md#fast-open).
 
-On an open connection without other traffic, every tunnel adds less than 1 ms to the round trip.
+On an open connection without other traffic, every tunnel adds half a millisecond or less to the round trip. On *Mobile*, the jitter of the link hides the difference.
 
 **Round trip on an open connection while 4 downloads run**, in ms, 3 runs. The last column of each network is what the downloads achieved meanwhile, in Mbit/s. A tunnel that leaves the link half empty has an easy time keeping the delay low.
 
 | | LAN p50 | p99 | Mbit/s | Region p50 | p99 | Mbit/s | Ocean p50 | p99 | Mbit/s |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| **ombrac** | 6.1 | 23 | 3,328 | 49 | 68 | 953 | 167 | 187 | 849 |
-| ombrac v0.7.13 | 4.7 | 14 | 2,300 | 39 | 56 | 841 | 151 | 159 | 188 |
-| Hysteria 2 | 1.7 | 5.2 | 2,119 | 61 | 94 | 944 | 180 | 260 | 520 |
-| TUIC | 1.8 | 4.8 | 2,329 | 59 | 69 | 944 | 175 | 309 | 427 |
-| shadowsocks | 1.3 | 20 | 12,330 | 99 | 104 | 947 | 151 | 153 | 403 |
-| No tunnel | 0.5 | 5.3 | 40,676 | 96 | 98 | 948 | 151 | 151 | 405 |
+| **ombrac** | 2.5 | 5.0 | 7,485 | 31 | 36 | 957 | 152 | 184 | 951 |
+| ombrac v0.8.0 | 3.8 | 13.8 | 5,378 | 47 | 62 | 949 | 164 | 187 | 833 |
+| Hysteria 2 | 1.2 | 3.1 | 2,748 | 59 | 92 | 935 | 195 | 275 | 526 |
+| TUIC | 1.3 | 3.3 | 3,105 | 57 | 92 | 935 | 170 | 284 | 429 |
+| shadowsocks | 3.6 | 13.1 | 9,133 | 96 | 99 | 940 | 151 | 151 | 402 |
+| No tunnel | 0.3 | 4.0 | 52,336 | 96 | 102 | 940 | 150 | 151 | 408 |
 
 | | Congested p50 | p99 | Mbit/s | Mobile p50 | p99 | Mbit/s |
 |---|--:|--:|--:|--:|--:|--:|
-| **ombrac** | 265 | 395 | 184 | 137 | 310 | 47 |
-| ombrac v0.7.13 | 205 | 413 | 98 | 171 | 465 | 46 |
-| Hysteria 2 | 451 | 724 | 145 | 133 | 288 | 47 |
-| TUIC | 203 | 501 | 171 | 133 | 273 | 47 |
-| shadowsocks | 231 | 851 | 182 | 146 | 591 | 47 |
-| No tunnel | 231 | 299 | 180 | 147 | 601 | 47 |
+| **ombrac** | 201 | 250 | 190 | 106 | 249 | 47 |
+| ombrac v0.8.0 | 270 | 368 | 187 | 127 | 291 | 46 |
+| Hysteria 2 | 562 | 671 | 146 | 124 | 299 | 46 |
+| TUIC | 301 | 622 | 141 | 126 | 267 | 46 |
+| shadowsocks | 219 | 879 | 174 | 139 | 375 | 47 |
+| No tunnel | 218 | 934 | 174 | 145 | 595 | 47 |
 
-On *Region*, ombrac fills the link with the shortest delay of the tunnels that do so. On *Congested*, TUIC has a shorter median delay at nearly the same speed. The p99 values on *Congested* and *Mobile* rest on few samples and vary a lot between runs.
+The p99 values on *Congested* and *Mobile* rest on few samples and vary a lot between runs.
 
 ## UDP
 
@@ -207,16 +246,15 @@ On *Region*, ombrac fills the link with the shortest delay of the tunnels that d
 
 | | Region loss | p99 ms | Ocean loss | p99 ms | Congested loss | p99 ms | Mobile loss | p99 ms |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|
-| **ombrac** | 0.00% | 31 | 0.20% | 151 | 1.95% | 201 | 3.87% | 130 |
-| ombrac v0.7.13 | 0.00% | 31 | 0.20% | 152 | 1.98% | 201 | 3.88% | 80 |
-| Hysteria 2 | 0.78% | 154 | 1.38% | 324 | 4.43% | 441 | 4.97% | 193 |
-| TUIC | 0.00% | 32 | 1.26% | 311 | 4.36% | 435 | 4.86% | 183 |
-| shadowsocks | 0.00% | 31 | 0.18% | 151 | 1.99% | 201 | 4.03% | 79 |
-| No tunnel | 0.00% | 31 | 0.18% | 151 | 1.99% | 201 | 4.04% | 79 |
+| **ombrac** | 0.00% | 31 | 0.16% | 151 | 1.99% | 201 | 3.93% | 79 |
+| ombrac v0.8.0 | 0.00% | 31 | 0.18% | 151 | 1.99% | 201 | 4.10% | 79 |
+| Hysteria 2 | 0.00% | 31 | 1.95% | 342 | 5.49% | 475 | 3.97% | 103 |
+| TUIC | 0.00% | 31 | 1.66% | 324 | 5.43% | 441 | 3.97% | 96 |
+| shadowsocks | 0.00% | 31 | 0.19% | 151 | 1.98% | 201 | 3.97% | 79 |
+| No tunnel | 0.00% | 30 | 0.19% | 151 | 1.96% | 201 | 3.97% | 78 |
 
-- No tunnel lost a packet on the LAN. The median round trip is within 2 ms of plain UDP everywhere.
-- The extra loss of Hysteria 2 and TUIC did not happen on the link. The kernel dropped those packets because a UDP socket on one of the hosts was full. In one run of each on *Ocean* that we looked into, it was the local SOCKS5 socket of the tunnel client, which did not read for a moment.
-- On *Mobile*, ombrac has a longer tail than v0.7.13: 130 ms against 80. The new congestion control is the likely reason, but we have not confirmed it.
+- No tunnel lost a packet on the LAN.
+- The extra loss of Hysteria 2 and TUIC did not happen on the link. The kernel dropped those packets because a UDP socket on one of the hosts was full.
 - shadowsocks forwards UDP as UDP and has no QUIC connection that could hold packets back.
 
 ## Sharing a link with other traffic
@@ -225,55 +263,57 @@ One download through the tunnel next to one ordinary TCP download, on a link wit
 
 | | Cubic, 100 ms queue | BBR, 100 ms queue | Cubic, 20 ms queue |
 |---|--:|--:|--:|
-| **ombrac** | 42 (41–43) | 35 (30–65) | 99 (99–99) |
-| ombrac v0.7.13 | 68 (65–68) | 40 (35–41) | 98 (98–99) |
-| Hysteria 2 | 52 (51–53) | 56 (52–56) | 97 (97–97) |
-| TUIC | 41 (41–42) | 55 (51–57) | 97 (97–97) |
-| shadowsocks | 37 (36–39) | 49 (49–51) | 92 (91–93) |
-| No tunnel (BBR) | 36 (35–36) | 49 (49–50) | 92 (91–92) |
+| **ombrac** | 40 (37–46) | 56 (55–57) | 87 (86–88) |
+| ombrac v0.8.0 | 40 (40–41) | 70 (20–70) | 99 (98–99) |
+| Hysteria 2 | 52 (52–52) | 52 (50–54) | 96 (96–96) |
+| TUIC | 40 (39–42) | 51 (50–51) | 96 (96–97) |
+| shadowsocks | 36 (35–36) | 49 (49–51) | 91 (91–92) |
+| No tunnel (BBR) | 37 (35–50) | 50 (48–53) | 92 (92–92) |
 
-With a queue much shorter than the round trip, Cubic gets almost nothing next to any flow that uses BBR, tunnel or not: 1 Mbit/s next to ombrac, 3 next to Hysteria 2 and 8 next to plain TCP with BBR. This is a known weakness of BBR version 1, which does not slow down when packets are lost. If this matters on your network, set `congestion` to `cubic`. That was not measured here, and Cubic is much slower on links with loss.
+- With a queue of 100 ms, ombrac takes a little less than half next to Cubic and a little more than half next to BBR.
+- With a queue of 20 ms, it takes 87%. That is less than the other tunnels, but it still leaves little for ordinary traffic. BBR causes this and not the tunnel, as plain TCP with BBR does the same in the last row: Cubic slows down after each lost packet, and BBR does not.
+- Which flow gets ahead can change from run to run. One of the three runs of v0.8.0 next to BBR ended at 20% and the others at 70%. In trials before these runs, both versions of ombrac once took 87% next to Cubic with the long queue.
 
 ## TUN
 
-The TUN endpoint runs a TCP/IP stack inside the client, which costs speed where CPU is the limit. Median of 3 runs, in Mbit/s.
+The TUN endpoint runs a TCP/IP stack inside the client, which costs speed where CPU is the limit. The stack has a thread of its own next to the one of the connection. Median of 2 runs, in Mbit/s.
 
 | | LAN, one download | 16 downloads | One upload | Ocean, one download | 16 downloads | One upload |
 |---|--:|--:|--:|--:|--:|--:|
-| **ombrac, TUN** | 1,989 | 2,204 | 1,553 | 225 | 940 | 225 |
-| ombrac v0.7.13, TUN | 802 | 1,443 | 573 | 45 | 528 | 43 |
-| ombrac, SOCKS5 | 2,775 | 3,590 | 2,896 | 231 | 937 | 230 |
+| **ombrac, TUN** | 3,915 | 4,294 | 4,473 | 947 | 949 | 957 |
+| ombrac v0.8.0, TUN | 2,728 | 2,816 | 2,417 | 233 | 959 | 227 |
+| ombrac, SOCKS5 | 8,731 | 8,051 | 8,786 | 953 | 952 | 951 |
 
-With 16 downloads on the LAN, the client in TUN mode peaks at 255 MiB of memory. With SOCKS5 it is 48.
+With 16 downloads on the LAN, the client in TUN mode peaks at 44 MiB of memory.
 
 ## Limits of this report
 
-- **One VM with 4 cores.** An Intel Xeon at 2.80 GHz with Linux 6.18. LAN results show which tunnel needs the least CPU, not what separate machines would reach.
+- **One VM with 4 cores.** An Intel Xeon at 2.10 GHz with Linux 6.18. LAN results show which tunnel needs the least CPU, not what separate machines would reach.
 - **Emulated links.** Loss is random and the rate is constant. Real networks lose packets in bursts and carry other traffic. Networks that slow down UDP on purpose would hurt every QUIC tunnel here, but not shadowsocks.
 - **Default settings.** Each tunnel can probably be made faster for a given network. In particular, Hysteria 2 has its own Brutal mode, which was not tested.
-- **We wrote both ombrac and this benchmark.** The scripts and raw data are public so that others can check them.
+- **One client.** How the tunnels cope with many clients at once was not measured.
+- **We wrote both ombrac and this benchmark.** The scripts and raw data are public so that others can check them. Three weaknesses that earlier runs showed were fixed before the final ones: many downloads at once on a LAN, the start of a download on *Mobile*, and TUN on a LAN.
 
 ## Reproduce it
 
 [`benches/README.md`](../benches/README.md) explains the tool. The settings used here, repeated in rounds so that changes in the speed of the machine affect every tunnel alike:
 
 ```bash
-SUBJECTS=direct,quinn,ombrac,ombrac-base,hysteria2,tuic-bbr,shadowsocks
-OTHERS=direct,ombrac,ombrac-base,hysteria2,tuic-bbr,shadowsocks
+SUBJECTS=direct,ombrac,ombrac-base,hysteria2,tuic-bbr,shadowsocks
 run() { sudo python3 benches/tunnel/run.py run --repeats 1 --first-repeat "$ROUND" "$@"; }
 
-# 5 rounds
-run --subjects $SUBJECTS --cases down-1,down-16,up-1 --secs 8 --warmup 4
 # 3 rounds
-run --subjects $SUBJECTS --cases latency,latency-loaded,udp --secs 12
-run --subjects $SUBJECTS --cases down-100 --scenarios lan,ocean --secs 8 --warmup 4
-run --subjects $OTHERS --cases share-cubic --scenarios home,home-shallow --secs 15 --warmup 10
-run --subjects $OTHERS --cases share-bbr --scenarios home --secs 15 --warmup 10
-run --subjects ombrac-tun,ombrac-tun-base --cases down-1,down-16,up-1 --scenarios lan,ocean --secs 8 --warmup 4
+run --subjects $SUBJECTS --cases start-1,down-1,down-16,up-1 --secs 6 --warmup 4
+run --subjects $SUBJECTS --cases down-100 --scenarios lan,ocean --secs 6 --warmup 4
+run --subjects $SUBJECTS --cases latency-loaded,udp --secs 8
+run --subjects $SUBJECTS --cases share-cubic --scenarios home,home-shallow --secs 15 --warmup 10
+run --subjects $SUBJECTS --cases share-bbr --scenarios home --secs 15 --warmup 10
 # 2 rounds
-run --subjects tuic --cases down-1,down-16,up-1 --secs 8 --warmup 4
+run --subjects ombrac-tun,ombrac-tun-base --cases down-1,down-16,up-1 --scenarios lan,ocean --secs 6 --warmup 4
+# 1 round
+run --subjects $SUBJECTS --cases latency --secs 8
 ```
 
-`ombrac-base` runs the v0.7.13 release binaries from `target/base`. A full pass takes about four hours.
+`ombrac-base` runs the binaries of v0.8.0 from `target/base`. A full pass takes a little over two hours.
 
-All results with their ranges are in [`benches/results/2026-12-26.md`](../benches/results/2026-12-26.md), next to the raw data. The commits named in the raw data differ from `077bb47` only in the benchmark tool.
+All results with their ranges are in [`benches/results/2026-12-26-ombrac-quic.md`](../benches/results/2026-12-26-ombrac-quic.md), next to the raw data. The report about v0.8.0 and its data are in the [history of this file](https://github.com/ombrac/ombrac/blob/v0.8.0/docs/benchmarks.md).

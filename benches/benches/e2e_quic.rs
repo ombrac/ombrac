@@ -124,7 +124,12 @@ fn make_runtime() -> tokio::runtime::Runtime {
 fn bench_stream_open(c: &mut Criterion) {
     let runtime = make_runtime();
     let harness = runtime.block_on(build_harness());
-    let dest: Address = harness.tcp_echo_addr.to_string().as_str().try_into().unwrap();
+    let dest: Address = harness
+        .tcp_echo_addr
+        .to_string()
+        .as_str()
+        .try_into()
+        .unwrap();
 
     c.bench_function("e2e/stream_open", |b| {
         b.to_async(&runtime).iter(|| {
@@ -143,7 +148,12 @@ fn bench_stream_open(c: &mut Criterion) {
 fn bench_tcp_echo_throughput(c: &mut Criterion) {
     let runtime = make_runtime();
     let harness = runtime.block_on(build_harness());
-    let dest: Address = harness.tcp_echo_addr.to_string().as_str().try_into().unwrap();
+    let dest: Address = harness
+        .tcp_echo_addr
+        .to_string()
+        .as_str()
+        .try_into()
+        .unwrap();
 
     let mut group = c.benchmark_group("e2e/tcp_echo");
     let sizes: &[usize] = &[1024, 16 * 1024, 256 * 1024];
@@ -192,8 +202,12 @@ fn bench_udp_datagram_rtt(c: &mut Criterion) {
                 || Bytes::from(vec![0xab; size]),
                 |payload| {
                     let client = harness.client.clone();
-                    let dest_addr: Address =
-                        harness.udp_echo_addr.to_string().as_str().try_into().unwrap();
+                    let dest_addr: Address = harness
+                        .udp_echo_addr
+                        .to_string()
+                        .as_str()
+                        .try_into()
+                        .unwrap();
                     async move {
                         let mut session = client.open_associate();
                         session.send_to(payload.clone(), dest_addr).await.unwrap();
@@ -213,7 +227,12 @@ fn bench_udp_datagram_rtt(c: &mut Criterion) {
 fn bench_concurrent_streams(c: &mut Criterion) {
     let runtime = make_runtime();
     let harness = runtime.block_on(build_harness());
-    let dest: Address = harness.tcp_echo_addr.to_string().as_str().try_into().unwrap();
+    let dest: Address = harness
+        .tcp_echo_addr
+        .to_string()
+        .as_str()
+        .try_into()
+        .unwrap();
 
     let mut group = c.benchmark_group("e2e/concurrent_streams");
     for &count in &[4usize, 16, 64] {

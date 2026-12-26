@@ -163,16 +163,18 @@ async fn http_proxy_plain_get_returns_origin_body() -> io::Result<()> {
 
     // Send absolute-URI GET (the format an HTTP proxy expects)
     let mut client = TcpStream::connect(proxy_addr).await?;
-    let request = format!(
-        "GET http://{origin}/ HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n",
-    );
+    let request =
+        format!("GET http://{origin}/ HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n",);
     client.write_all(request.as_bytes()).await?;
     client.flush().await?;
 
     let raw = read_until_eof(&mut client, 4096).await?;
     let text = String::from_utf8_lossy(&raw);
 
-    assert!(text.starts_with("HTTP/1.1 200"), "expected 200, got: {text:?}");
+    assert!(
+        text.starts_with("HTTP/1.1 200"),
+        "expected 200, got: {text:?}"
+    );
     assert!(text.contains("hello-from-origin"), "body missing: {text:?}");
 
     let _ = shutdown.send(());
@@ -186,9 +188,7 @@ async fn http_proxy_connect_creates_tcp_tunnel() -> io::Result<()> {
     let echo = spawn_tcp_echo().await;
 
     let mut client = TcpStream::connect(proxy_addr).await?;
-    let connect_req = format!(
-        "CONNECT {echo} HTTP/1.1\r\nHost: {echo}\r\n\r\n",
-    );
+    let connect_req = format!("CONNECT {echo} HTTP/1.1\r\nHost: {echo}\r\n\r\n",);
     client.write_all(connect_req.as_bytes()).await?;
 
     // Read the proxy's 200 response (single line + headers, until \r\n\r\n).
@@ -255,7 +255,8 @@ async fn http_proxy_unreachable_destination_returns_5xx() -> io::Result<()> {
 
     let mut client = TcpStream::connect(proxy_addr).await?;
     // Port 1 on loopback: almost certainly nothing listening.
-    let request = "GET http://127.0.0.1:1/ HTTP/1.1\r\nHost: 127.0.0.1:1\r\nConnection: close\r\n\r\n";
+    let request =
+        "GET http://127.0.0.1:1/ HTTP/1.1\r\nHost: 127.0.0.1:1\r\nConnection: close\r\n\r\n";
     client.write_all(request.as_bytes()).await?;
 
     let raw = read_until_eof(&mut client, 1024).await?;

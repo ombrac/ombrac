@@ -91,8 +91,10 @@ impl<C: Connection> DatagramTunnel<C> {
 
                 let c = metrics.counters();
                 c.udp_sessions_closed.fetch_add(1, Ordering::Relaxed);
-                c.bytes_rx
-                    .fetch_add(session.upstream_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
+                c.bytes_rx.fetch_add(
+                    session.upstream_bytes.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
                 c.bytes_tx.fetch_add(
                     session.downstream_bytes.load(Ordering::Relaxed),
                     Ordering::Relaxed,

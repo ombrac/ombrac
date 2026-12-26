@@ -11,7 +11,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use ombrac_transport::quic::{Congestion, TransportConfig};
+use ombrac_transport::quic::{
+    Congestion, DEFAULT_SEND_WINDOW, DEFAULT_STREAM_RECEIVE_WINDOW, TransportConfig,
+};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -107,17 +109,16 @@ pub struct WindowArgs {
 }
 
 impl WindowArgs {
-    /// Same settings the ombrac binaries use by default, plus the windows.
+    /// Same settings the ombrac binaries use by default, unless given.
     pub fn transport(&self) -> Result<TransportConfig> {
         let mut config = TransportConfig::default();
         config.congestion(Congestion::Bbr, None)?;
         config.max_open_bidirectional_streams(1000)?;
-        if let Some(window) = self.stream_receive_window {
-            config.stream_receive_window(window)?;
-        }
-        if let Some(window) = self.send_window {
-            config.send_window(window)?;
-        }
+        config.stream_receive_window(
+            self.stream_receive_window
+                .unwrap_or(DEFAULT_STREAM_RECEIVE_WINDOW),
+        )?;
+        config.send_window(self.send_window.unwrap_or(DEFAULT_SEND_WINDOW))?;
         Ok(config)
     }
 }

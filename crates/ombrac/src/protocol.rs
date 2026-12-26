@@ -516,8 +516,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_address_to_socket_addr_ipv6() {
-        let addr =
-            Address::SocketV6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 443, 0, 0));
+        let addr = Address::SocketV6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 443, 0, 0));
         let result = addr.to_socket_addr().await.unwrap();
         assert_eq!(result.port(), 443);
     }
@@ -747,14 +746,9 @@ mod tests {
     #[test]
     fn test_split_packet_data_integrity() {
         let original: Vec<u8> = (0u16..500).map(|i| (i % 256) as u8).collect();
-        let frags: Vec<_> = UdpPacket::split_packet(
-            9,
-            make_ipv4_addr(),
-            Bytes::from(original.clone()),
-            100,
-            5,
-        )
-        .collect();
+        let frags: Vec<_> =
+            UdpPacket::split_packet(9, make_ipv4_addr(), Bytes::from(original.clone()), 100, 5)
+                .collect();
         let reassembled: Vec<u8> = frags
             .iter()
             .flat_map(|f| match f {
@@ -774,8 +768,7 @@ mod tests {
 
     #[test]
     fn test_address_display_ipv4() {
-        let addr =
-            Address::SocketV4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 8080));
+        let addr = Address::SocketV4(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), 8080));
         assert_eq!(format!("{addr}"), "127.0.0.1:8080");
     }
 
