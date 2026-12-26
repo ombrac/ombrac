@@ -72,67 +72,75 @@ pub struct SplitRead {
 }
 
 impl SplitRead {
+    /// Returns the next valid packet, or `None` when the stack is gone.
     pub async fn recv(&mut self) -> Option<UdpPacket> {
-        self.recv.recv().await.and_then(|data| {
-            let original_bytes = data.into_bytes();
+        loop {
+            // Skip malformed packets, one must not end the whole tunnel.
+            if let Some(packet) = Self::parse(self.recv.recv().await?) {
+                return Some(packet);
+            }
+        }
+    }
 
-            // Compute the IP header length so we can slice the payload from the
-            // original Bytes without relying on pointer arithmetic against
-            // smoltcp's slice references.
-            let ip_header_len = match IpPacket::new_checked(original_bytes.as_ref()) {
-                Ok(IpPacket::Ipv4(p)) => p.header_len() as usize,
-                Ok(IpPacket::Ipv6(_)) => smoltcp::wire::IPV6_HEADER_LEN,
-                Err(_e) => {
-                    error!("invalid IP packet: {_e}");
-                    return None;
-                }
-            };
+    fn parse(data: Packet) -> Option<UdpPacket> {
+        let original_bytes = data.into_bytes();
 
-            let (src_ip, dst_ip) = {
-                let packet = IpPacket::new_checked(original_bytes.as_ref()).ok()?;
-                (packet.src_addr(), packet.dst_addr())
-            };
-
-            // Re-parse the UDP header from the IP payload, but track its byte
-            // range inside `original_bytes` so we can slice it cheaply.
-            const UDP_HEADER_LEN: usize = 8;
-            if original_bytes.len() < ip_header_len + UDP_HEADER_LEN {
-                error!("packet too short for UDP header");
+        // Compute the IP header length so we can slice the payload from the
+        // original Bytes without relying on pointer arithmetic against
+        // smoltcp's slice references.
+        let ip_header_len = match IpPacket::new_checked(original_bytes.as_ref()) {
+            Ok(IpPacket::Ipv4(p)) => p.header_len() as usize,
+            Ok(IpPacket::Ipv6(_)) => smoltcp::wire::IPV6_HEADER_LEN,
+            Err(_e) => {
+                error!("invalid IP packet: {_e}");
                 return None;
             }
+        };
 
-            let udp_segment = &original_bytes[ip_header_len..];
-            let udp_packet = match smoltcp::wire::UdpPacket::new_checked(udp_segment) {
-                Ok(p) => p,
-                Err(_e) => {
-                    error!(
-                        "invalid UDP packet: {_e}, src_ip: {src_ip}, dst_ip: {dst_ip}"
-                    );
-                    return None;
-                }
-            };
-            let src_port = udp_packet.src_port();
-            let dst_port = udp_packet.dst_port();
-            let payload_len = udp_packet.payload().len();
+        let (src_ip, dst_ip) = {
+            let packet = IpPacket::new_checked(original_bytes.as_ref()).ok()?;
+            (packet.src_addr(), packet.dst_addr())
+        };
 
-            let payload_start = ip_header_len + UDP_HEADER_LEN;
-            let payload_end = payload_start + payload_len;
-            if payload_end > original_bytes.len() {
-                error!("UDP payload length exceeds packet bounds");
+        // Re-parse the UDP header from the IP payload, but track its byte
+        // range inside `original_bytes` so we can slice it cheaply.
+        const UDP_HEADER_LEN: usize = 8;
+        if original_bytes.len() < ip_header_len + UDP_HEADER_LEN {
+            error!("packet too short for UDP header");
+            return None;
+        }
+
+        let udp_segment = &original_bytes[ip_header_len..];
+        let udp_packet = match smoltcp::wire::UdpPacket::new_checked(udp_segment) {
+            Ok(p) => p,
+            Err(_e) => {
+                error!(
+                    "invalid UDP packet: {_e}, src_ip: {src_ip}, dst_ip: {dst_ip}"
+                );
                 return None;
             }
-            let payload_bytes = original_bytes.slice(payload_start..payload_end);
+        };
+        let src_port = udp_packet.src_port();
+        let dst_port = udp_packet.dst_port();
+        let payload_len = udp_packet.payload().len();
 
-            let src_addr = SocketAddr::new(src_ip, src_port);
-            let dst_addr = SocketAddr::new(dst_ip, dst_port);
+        let payload_start = ip_header_len + UDP_HEADER_LEN;
+        let payload_end = payload_start + payload_len;
+        if payload_end > original_bytes.len() {
+            error!("UDP payload length exceeds packet bounds");
+            return None;
+        }
+        let payload_bytes = original_bytes.slice(payload_start..payload_end);
 
-            trace!("created UDP socket for {src_addr} <-> {dst_addr}");
+        let src_addr = SocketAddr::new(src_ip, src_port);
+        let dst_addr = SocketAddr::new(dst_ip, dst_port);
 
-            Some(UdpPacket {
-                data: Packet::new(payload_bytes),
-                src_addr,
-                dst_addr,
-            })
+        trace!("created UDP socket for {src_addr} <-> {dst_addr}");
+
+        Some(UdpPacket {
+            data: Packet::new(payload_bytes),
+            src_addr,
+            dst_addr,
         })
     }
 }
@@ -299,12 +307,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn split_read_returns_none_on_garbage() {
+    async fn split_read_skips_garbage() {
         let (tx, rx) = tokio::sync::mpsc::channel::<Packet>(4);
         let mut reader = SplitRead { recv: rx };
+
+        let builder = PacketBuilder::ipv4([10, 0, 0, 1], [10, 0, 0, 2], 64).udp(2000, 53);
+        let mut frame = Vec::with_capacity(builder.size(5));
+        builder.write(&mut frame, b"query").unwrap();
+
+        // `None` ends the UDP forwarding of the TUN endpoint, so a malformed
+        // packet must not lead to it.
         tx.send(Packet::new(Bytes::from_static(&[0xff, 0xff, 0xff]))).await.unwrap();
-        let got = reader.recv().await;
-        // Invalid IP packet → returns None (skipped, not propagated)
-        assert!(got.is_none());
+        tx.send(Packet::new(Bytes::from(frame))).await.unwrap();
+        drop(tx);
+
+        assert_eq!(reader.recv().await.unwrap().data(), b"query");
+        assert!(reader.recv().await.is_none());
     }
 }

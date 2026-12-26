@@ -35,6 +35,7 @@ datagram = [
 
 # Composite features
 binary = [
+    "dep:mimalloc",
     "tracing",
     "datagram",
     "dep:tracing-appender",
@@ -78,8 +79,12 @@ tracing = { workspace = true, features = ["attributes"], optional = true }
 tracing-appender = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, features = ["ansi", "env-filter", "registry"], optional = true }
 
+# The allocator of musl takes one lock for all threads. Used by the binary only.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { workspace = true, optional = true }
+
 [dev-dependencies]
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
 
 [build-dependencies]
 cbindgen = { workspace = true }

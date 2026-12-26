@@ -7,6 +7,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use smoltcp::wire::{IpProtocol, IpVersion, Ipv4Address, Ipv4Packet, Ipv6Address, Ipv6Packet};
 use tokio::sync::mpsc;
+use tokio_util::sync::PollSender;
 
 use crate::tcp::TcpConnection;
 use crate::{buffer::BufferPool, udp::UdpTunnel};
@@ -62,6 +63,15 @@ impl<'a, T: AsRef<[u8]> + ?Sized> IpPacket<&'a T> {
     }
 }
 
+/// Bytes buffered between an application and the stack, per direction of a TCP
+/// connection. A connection can take four times this, since the stack and the
+/// stream both hold a buffer for each direction.
+#[cfg(not(target_os = "ios"))]
+const DEFAULT_TCP_BUFFER_SIZE: usize = 64 * 1024;
+// A network extension on iOS has about 50 MB for everything.
+#[cfg(target_os = "ios")]
+const DEFAULT_TCP_BUFFER_SIZE: usize = 16 * 1024;
+
 #[derive(Clone, Debug)]
 pub struct NetStackConfig {
     pub mtu: usize,
@@ -91,8 +101,8 @@ impl Default for NetStackConfig {
             mtu: 1500,
             channel_size: 4096,
             number_workers: std::thread::available_parallelism().map_or(4, |n| n.get()),
-            tcp_send_buffer_size: 16 * 1024,
-            tcp_recv_buffer_size: 16 * 1024,
+            tcp_send_buffer_size: DEFAULT_TCP_BUFFER_SIZE,
+            tcp_recv_buffer_size: DEFAULT_TCP_BUFFER_SIZE,
             buffer_pool_size: 32,
             buffer_pool_default_buffer_size: 2 * 1024,
             ipv4_addr: DEFAULT_IPV4_ADDR,
@@ -160,7 +170,6 @@ impl NetStack {
                 config.clone(),
                 tcp_outbound_stack,
                 packet_sender.clone(),
-                buffer_pool.clone(),
             ),
             UdpTunnel::new(
                 config.into(),
@@ -180,16 +189,16 @@ impl NetStack {
 }
 
 pub struct StackSplitSink {
-    udp_inbound: mpsc::Sender<Packet>,
-    tcp_inbound: mpsc::Sender<Packet>,
+    udp_inbound: PollSender<Packet>,
+    tcp_inbound: PollSender<Packet>,
     packet_container: Option<(Packet, IpProtocol)>,
 }
 
 impl StackSplitSink {
     pub fn new(udp_inbound: mpsc::Sender<Packet>, tcp_inbound: mpsc::Sender<Packet>) -> Self {
         Self {
-            udp_inbound,
-            tcp_inbound,
+            udp_inbound: PollSender::new(udp_inbound),
+            tcp_inbound: PollSender::new(tcp_inbound),
             packet_container: None,
         }
     }
@@ -243,30 +252,30 @@ impl futures::Sink<Packet> for StackSplitSink {
         };
 
         let sender = match proto {
-            IpProtocol::Udp => self.udp_inbound.clone(),
-            IpProtocol::Tcp | IpProtocol::Icmp | IpProtocol::Icmpv6 => self.tcp_inbound.clone(),
+            IpProtocol::Udp => &mut self.udp_inbound,
+            IpProtocol::Tcp | IpProtocol::Icmp | IpProtocol::Icmpv6 => &mut self.tcp_inbound,
             _ => {
                 error!("Unsupported protocol for packet: {proto:?}");
                 return Poll::Ready(Ok(()));
             }
         };
-        let mut fut = Box::pin(sender.reserve());
 
-        match fut.as_mut().poll(cx) {
-            Poll::Ready(Ok(permit)) => {
-                permit.send(item);
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(_)) => {
-                let msg = format!("Failed to send packet: channel closed for protocol {proto:?}");
-                debug!("{}", msg);
-                Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, msg)))
-            }
+        // The sender keeps its place in the queue between polls, so this task
+        // is woken when a full channel has room again.
+        let sent = match sender.poll_reserve(cx) {
+            Poll::Ready(Ok(())) => sender.send_item(item),
+            Poll::Ready(Err(e)) => Err(e),
             Poll::Pending => {
                 self.packet_container = Some((item, proto));
-                Poll::Pending
+                return Poll::Pending;
             }
-        }
+        };
+
+        Poll::Ready(sent.map_err(|_| {
+            let msg = format!("Failed to send packet: channel closed for protocol {proto:?}");
+            debug!("{}", msg);
+            io::Error::new(io::ErrorKind::BrokenPipe, msg)
+        }))
     }
 
     fn poll_close(
@@ -409,6 +418,28 @@ mod tests {
 
         let got = tcp_rx.recv().await.expect("tcp packet should arrive");
         assert!(!got.data().is_empty());
+    }
+
+    #[tokio::test]
+    async fn split_sink_wakes_up_when_a_full_channel_drains() {
+        let (udp_tx, mut udp_rx) = mpsc::channel::<Packet>(1);
+        let (tcp_tx, _tcp_rx) = mpsc::channel::<Packet>(1);
+        let mut sink = StackSplitSink::new(udp_tx, tcp_tx);
+        let packet =
+            || Packet::new(build_ipv4_udp([10, 0, 0, 1], [10, 0, 0, 2], 1000, 53, b"dns"));
+
+        sink.send(packet()).await.unwrap();
+        let blocked = tokio::spawn(async move { sink.send(packet()).await });
+        // Let the second packet find the channel full before there is room.
+        tokio::task::yield_now().await;
+        assert!(!blocked.is_finished());
+
+        udp_rx.recv().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), blocked)
+            .await
+            .expect("the sink was never woken")
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

@@ -55,6 +55,7 @@ endpoint-tun = [
 
 # Composite features
 binary = [
+    "dep:mimalloc",
     "tracing",
     "datagram",
     "dep:tracing-appender",
@@ -116,6 +117,10 @@ tun-rs = { workspace = true, features = ["async_tokio", "async_framed", "address
 dashmap = { workspace = true, optional = true }
 hickory-proto = { workspace = true, optional = true }
 crossbeam-queue = { workspace = true, features = ["std"], optional = true }
+
+# The allocator of musl takes one lock for all threads. Used by the binary only.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }

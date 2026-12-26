@@ -48,7 +48,8 @@ Packets queue for at most 100 ms and are dropped after that. Jitter never reorde
 | `direct` | Plain TCP or UDP without a tunnel |
 | `quinn` | Bare QUIC streams, BBR, the default windows of ombrac. The gap to `ombrac` is the cost of ombrac itself |
 | `ombrac` | Default settings |
-| `ombrac-base` | Older ombrac binaries that you put in `target/base`, to compare before and after a change. Runs only when named in `--subjects` |
+| `ombrac-tun` | ombrac through its TUN device instead of SOCKS5, so the client also runs the userspace TCP/IP stack |
+| `ombrac-base`, `ombrac-tun-base` | Older ombrac binaries that you put in `target/base`, to compare before and after a change. Run only when named in `--subjects` |
 | `hysteria2` | Hysteria 2 without a bandwidth setting, so it uses BBR and not Brutal |
 | `tuic`, `tuic-bbr` | TUIC as implemented by sing-box, with its default Cubic and with BBR |
 | `shadowsocks` | shadowsocks-rust, `2022-blake3-aes-128-gcm`, over TCP with the kernel's congestion control |

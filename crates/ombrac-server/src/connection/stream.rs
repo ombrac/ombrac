@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use futures::stream::FuturesUnordered;
 use futures::{SinkExt, StreamExt};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -24,6 +25,8 @@ use crate::connection::dns;
 const MAX_CONCURRENT_CONNECTIONS: usize = 4096;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Head start of each address of a domain before the next one is tried.
+const CONNECT_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 
 pub(crate) struct StreamTunnel<C: Connection> {
     connection: Arc<C>,
@@ -161,22 +164,30 @@ impl<C: Connection> StreamTunnel<C> {
 
     /// Attempts to connect to the destination address with a timeout.
     ///
+    /// Tries all addresses of a domain, see [`connect_any`].
+    ///
     /// # Errors
     ///
     /// Returns an error if DNS resolution fails or the connection times out.
     async fn connect_to_destination(destination: &protocol::Address) -> io::Result<TcpStream> {
-        let addr = match destination {
-            protocol::Address::SocketV4(addr) => SocketAddr::V4(*addr),
-            protocol::Address::SocketV6(addr) => SocketAddr::V6(*addr),
+        let addrs = match destination {
+            protocol::Address::SocketV4(addr) => vec![SocketAddr::V4(*addr)],
+            protocol::Address::SocketV6(addr) => vec![SocketAddr::V6(*addr)],
             protocol::Address::Domain(domain, port) => {
                 // Use shared DNS resolver for DNS resolution
-                dns::resolve_domain(domain, *port).await?
+                dns::resolve_all(domain, *port).await?
             }
         };
 
-        tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(addr))
+        let stream = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, connect_any(&addrs))
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connection timeout"))?
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connection timeout"))??;
+
+        // Forward small writes right away. Otherwise Nagle's algorithm holds
+        // them back until the destination acknowledges the previous ones.
+        let _ = stream.set_nodelay(true);
+
+        Ok(stream)
     }
 
     /// Sends the connection response to the client.
@@ -255,6 +266,41 @@ impl<C: Connection> StreamTunnel<C> {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Connects to the first address that answers (RFC 8305, "Happy Eyeballs").
+///
+/// The next address is tried when an attempt fails or takes longer than
+/// [`CONNECT_ATTEMPT_DELAY`], while the earlier attempts go on. Returns the
+/// error of the first address when none can be reached.
+async fn connect_any(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
+    let mut remaining = addrs.iter();
+    let mut attempts = FuturesUnordered::new();
+    let mut first_error: Option<(usize, io::Error)> = None;
+
+    loop {
+        if let Some(addr) = remaining.next() {
+            let index = addrs.len() - remaining.len();
+            attempts.push(async move { (index, TcpStream::connect(addr).await) });
+        }
+        let more = remaining.len() > 0;
+
+        tokio::select! {
+            result = attempts.next() => match result {
+                Some((_, Ok(stream))) => return Ok(stream),
+                Some((index, Err(e))) => {
+                    if first_error.as_ref().is_none_or(|(i, _)| index < *i) {
+                        first_error = Some((index, e));
+                    }
+                }
+                None => return Err(first_error.map_or_else(
+                    || io::Error::new(io::ErrorKind::NotFound, "no address to connect to"),
+                    |(_, e)| e,
+                )),
+            },
+            _ = tokio::time::sleep(CONNECT_ATTEMPT_DELAY), if more => {}
         }
     }
 }
@@ -352,5 +398,45 @@ impl DisconnectReason<'_> {
             Some(e) => is_clean_stream_close(e),
             None => true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    /// An address of this host that refuses connections.
+    async fn refusing() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap()
+    }
+
+    #[tokio::test]
+    async fn connect_any_moves_on_when_an_address_fails() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good = listener.local_addr().unwrap();
+
+        let start = Instant::now();
+        let stream = connect_any(&[refusing().await, good]).await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), good);
+        // A failure starts the next attempt at once. Windows retries a refused
+        // connection for about 2 s before it fails, so there the next attempt
+        // starts after the delay instead.
+        let limit = if cfg!(windows) {
+            CONNECT_ATTEMPT_DELAY * 4
+        } else {
+            CONNECT_ATTEMPT_DELAY
+        };
+        assert!(start.elapsed() < limit);
+    }
+
+    #[tokio::test]
+    async fn connect_any_reports_the_failure() {
+        let addrs = [refusing().await, refusing().await];
+        let error = connect_any(&addrs).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+
+        assert!(connect_any(&[]).await.is_err());
     }
 }

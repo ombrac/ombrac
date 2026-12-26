@@ -177,12 +177,17 @@ mod fakedns {
     }
 }
 
+/// MTU of a TUN device unless configured otherwise.
+pub const DEFAULT_MTU: u16 = 1500;
+
 #[derive(Debug, Clone)]
 pub struct TunConfig {
     pub fakedns_cidr: Ipv4Net,
     pub udp_idle_timeout: Duration,
     pub udp_session_channel_capacity: usize,
     pub disable_udp_443: bool,
+    /// MTU of the TUN device. Larger packets move more data per system call.
+    pub mtu: u16,
 }
 
 impl Default for TunConfig {
@@ -194,6 +199,7 @@ impl Default for TunConfig {
             udp_idle_timeout: Duration::from_secs(60),
             udp_session_channel_capacity: 2048,
             disable_udp_443: false,
+            mtu: DEFAULT_MTU,
         }
     }
 }
@@ -231,7 +237,10 @@ impl Tun {
         let framed = DeviceFramed::new(device, BytesCodec::new());
         let (tun_sink, tun_stream) = framed.split::<bytes::Bytes>();
 
-        let (stack, tcp_listener, udp_socket) = NetStack::new(NetStackConfig::default());
+        let (stack, tcp_listener, udp_socket) = NetStack::new(NetStackConfig {
+            mtu: self.config.mtu.into(),
+            ..NetStackConfig::default()
+        });
         let (stack_sink, stack_stream) = stack.split();
 
         let shutdown_token = CancellationToken::new();

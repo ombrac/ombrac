@@ -52,6 +52,7 @@ impl Server {
                         }
                     };
 
+                    let _ = stream.set_nodelay(true);
                     let client = self.client.clone();
                     tokio::spawn(async move {
                         let io = TokioIo::new(stream);

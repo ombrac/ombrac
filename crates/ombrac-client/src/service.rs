@@ -291,7 +291,7 @@ impl OmbracClient {
         ombrac: Arc<Client<QuicClient, QuicConnection>>,
         mut shutdown_rx: broadcast::Receiver<()>,
     ) -> Result<()> {
-        use crate::endpoint::tun::{AsyncDevice, Tun, TunConfig};
+        use crate::endpoint::tun::{AsyncDevice, DEFAULT_MTU, Tun, TunConfig};
 
         let config = require_config!(config.endpoint.tun.as_ref(), "endpoint.tun")?;
 
@@ -314,7 +314,7 @@ impl OmbracClient {
                         use std::str::FromStr;
 
                         let mut builder = tun_rs::DeviceBuilder::new();
-                        builder = builder.mtu(config.tun_mtu.unwrap_or(1500));
+                        builder = builder.mtu(config.tun_mtu.unwrap_or(DEFAULT_MTU));
 
                         if let Some(ip_str) = &config.tun_ipv4 {
                             let ip = ipnet::Ipv4Net::from_str(ip_str).map_err(|e| {
@@ -360,6 +360,11 @@ impl OmbracClient {
                 Error::Config(format!("failed to parse fake_dns cidr '{value}': {e}"))
             })?;
         };
+        // A device passed in as `tun_fd` was set up by someone else, and
+        // `tun_mtu` is documented to be ignored for it.
+        if config.tun_fd.is_none() {
+            tun_config.mtu = config.tun_mtu.unwrap_or(DEFAULT_MTU);
+        }
         if let Some(value) = config.disable_udp_443 {
             tun_config.disable_udp_443 = value;
         };

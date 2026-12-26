@@ -74,6 +74,9 @@ aws-lc-rs = { version = "1", default-features = false }
 webpki-roots = { version = "1.0", default-features = false }
 rustls-pemfile = { version = "2", default-features = false }
 
+# allocator
+mimalloc = { version = "3.7", default-features = false }
+
 # logging
 tracing = { version = "0.1", default-features = false }
 tracing-subscriber = { version = "0.3", default-features = false }
@@ -86,6 +89,10 @@ rcgen = { version = "0.14", default-features = false }
 
 # benches
 criterion = { version = "0.8", default-features = false }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(nightly)'] }

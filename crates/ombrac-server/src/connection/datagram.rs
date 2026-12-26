@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -61,6 +62,13 @@ pub(crate) struct DatagramSession {
     created_at: Instant,
 }
 
+impl DatagramSession {
+    fn count_upstream(&self, data: &Bytes) {
+        self.upstream_bytes
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
+    }
+}
+
 impl<C: Connection> DatagramTunnel<C> {
     pub(crate) fn new(connection: Arc<C>, shutdown: CancellationToken, metrics: Metrics) -> Self {
         Self {
@@ -111,6 +119,16 @@ impl<C: Connection> DatagramTunnel<C> {
 
     /// Main loop to accept incoming datagrams from the client connection.
     pub(crate) async fn accept_loop(self) -> io::Result<()> {
+        let tunnel = Arc::new(self);
+        let result = tunnel.run().await;
+        // Handlers may still hold the tunnel while they wait for DNS, so end
+        // the sessions here instead of leaving that to the last of them.
+        tunnel.shutdown.cancel();
+        tunnel.sessions.invalidate_all();
+        result
+    }
+
+    async fn run(self: &Arc<Self>) -> io::Result<()> {
         loop {
             tokio::select! {
                 _ = self.shutdown.cancelled() => break,
@@ -135,7 +153,7 @@ impl<C: Connection> DatagramTunnel<C> {
 
     /// Handles a single upstream packet from the client.
     /// This involves decoding, reassembly, session management, and forwarding to the destination.
-    async fn handle_upstream_packet(&self, packet_bytes: Bytes) -> io::Result<()> {
+    async fn handle_upstream_packet(self: &Arc<Self>, packet_bytes: Bytes) -> io::Result<()> {
         let packet = match UdpPacket::decode(&packet_bytes) {
             Ok(p) => p,
             Err(e) => {
@@ -152,54 +170,77 @@ impl<C: Connection> DatagramTunnel<C> {
                 .reassemblies_completed
                 .fetch_add(1, Ordering::Relaxed);
         }
-        if let Some((session_id, address, data)) = reassembled {
-            let session = match self.get_or_create_session(session_id, &address).await {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!("Failed to get or create session: {e}");
-                    return Ok(()); // Drop packet on error
-                }
-            };
+        let Some((session_id, address, data)) = reassembled else {
+            return Ok(());
+        };
 
-            // Acquire semaphore permit to limit concurrent packet handlers
-            let permit = match self.semaphore.clone().acquire_owned().await {
-                Ok(p) => p,
-                Err(_) => {
-                    warn!("Semaphore closed, dropping packet");
-                    return Ok(());
-                }
-            };
-
-            // This is a cheap, reference-counted clone, not a deep copy of the cache data.
-            let dns_cache = self.dns_cache.clone();
-
-            let future = async move {
-                // Permit is automatically released when dropped
-                let _permit = permit;
-
-                session
-                    .upstream_bytes
-                    .fetch_add(data.len() as u64, Ordering::Relaxed);
-
-                match lookup_host(&dns_cache, &address).await {
-                    Ok(dest_addr) => {
-                        if let Err(err) = session.socket.send_to(&data, dest_addr).await {
-                            warn!("Failed to send udp packet to {address}: {err}");
+        // Packets of a known session to a known address leave right here. That
+        // keeps them in order and costs no task for each of them.
+        if let Some(session) = self.sessions.get(&session_id).await
+            && let Some(dest) = cached_addr(&self.dns_cache, &address).await
+        {
+            session.count_upstream(&data);
+            match session.socket.try_send_to(&data, dest) {
+                Ok(_) => return Ok(()),
+                // The socket buffer is full, so wait for space in a task.
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.spawn_limited(async move {
+                        if let Err(_err) = session.socket.send_to(&data, dest).await {
+                            warn!("Failed to send udp packet to {address}: {_err}");
                         }
-                    }
-                    Err(err) => {
-                        warn!("Failed to resolve DNS for {address}: {err}");
-                    }
+                    })
+                    .await;
                 }
-            };
-
-            #[cfg(not(feature = "tracing"))]
-            tokio::spawn(future);
-            #[cfg(feature = "tracing")]
-            tokio::spawn(future.in_current_span());
+                Err(_err) => warn!("Failed to send udp packet to {address}: {_err}"),
+            }
+            return Ok(());
         }
 
+        // Anything else may have to wait for DNS. Do that in a task, so that it
+        // does not hold up the packets of other sessions.
+        let tunnel = Arc::clone(self);
+        self.spawn_limited(async move {
+            let session = match tunnel.get_or_create_session(session_id, &address).await {
+                Ok(session) => session,
+                Err(_e) => {
+                    warn!("Failed to get or create session: {_e}");
+                    return; // Drop packet on error
+                }
+            };
+            session.count_upstream(&data);
+
+            match lookup_host(&tunnel.dns_cache, &address).await {
+                Ok(dest_addr) => {
+                    if let Err(_err) = session.socket.send_to(&data, dest_addr).await {
+                        warn!("Failed to send udp packet to {address}: {_err}");
+                    }
+                }
+                Err(_err) => {
+                    warn!("Failed to resolve DNS for {address}: {_err}");
+                }
+            }
+        })
+        .await;
+
         Ok(())
+    }
+
+    /// Spawns a packet handler, after waiting for one of the limited permits.
+    async fn spawn_limited(&self, handler: impl Future<Output = ()> + Send + 'static) {
+        let Ok(permit) = self.semaphore.clone().acquire_owned().await else {
+            warn!("Semaphore closed, dropping packet");
+            return;
+        };
+        let future = async move {
+            // Permit is automatically released when dropped
+            let _permit = permit;
+            handler.await;
+        };
+
+        #[cfg(not(feature = "tracing"))]
+        tokio::spawn(future);
+        #[cfg(feature = "tracing")]
+        tokio::spawn(future.in_current_span());
     }
 
     /// Retrieves an existing session or creates a new one.
@@ -357,20 +398,32 @@ impl<C: Connection> DownstreamHandler<C> {
     }
 }
 
+/// The socket address of `address`, if that is known without a DNS lookup.
+async fn cached_addr(dns_cache: &Cache<Bytes, IpAddr>, address: &Address) -> Option<SocketAddr> {
+    match address {
+        Address::SocketV4(addr) => Some(SocketAddr::V4(*addr)),
+        Address::SocketV6(addr) => Some(SocketAddr::V6(*addr)),
+        Address::Domain(domain, port) => {
+            let ip = dns_cache.get(domain).await?;
+            Some(SocketAddr::new(ip, *port))
+        }
+    }
+}
+
 async fn lookup_host(
     dns_cache: &Cache<Bytes, IpAddr>,
     address: &Address,
 ) -> io::Result<SocketAddr> {
+    // Try to get from cache first (fast path)
+    if let Some(addr) = cached_addr(dns_cache, address).await {
+        return Ok(addr);
+    }
+
     match address {
         Address::SocketV4(addr) => Ok(SocketAddr::V4(*addr)),
         Address::SocketV6(addr) => Ok(SocketAddr::V6(*addr)),
         Address::Domain(domain, port) => {
             let port = *port;
-
-            // Try to get from cache first (fast path)
-            if let Some(ip) = dns_cache.get(domain).await {
-                return Ok(SocketAddr::new(ip, port));
-            }
 
             // Use shared DNS resolver for DNS resolution
             let addr = dns::resolve_domain(domain, port).await?;
