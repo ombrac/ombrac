@@ -9,6 +9,7 @@ use dashmap::{DashMap, Entry};
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
 use ipnet::Ipv4Net;
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tun_rs::async_framed::{BytesCodec, DeviceFramed};
@@ -209,6 +210,8 @@ pub struct Tun {
     config: Arc<TunConfig>,
     client: Arc<Client<QuicClient, QuicConnection>>,
     fakedns: Arc<FakeDns>,
+    /// The runtime of the relays, if not the one that runs the TCP/IP stack.
+    relays: Option<Handle>,
 }
 
 impl Clone for Tun {
@@ -217,6 +220,7 @@ impl Clone for Tun {
             config: self.config.clone(),
             client: self.client.clone(),
             fakedns: self.fakedns.clone(),
+            relays: self.relays.clone(),
         }
     }
 }
@@ -227,7 +231,22 @@ impl Tun {
             fakedns: Arc::new(FakeDns::new(config.fakedns_cidr)),
             config,
             client,
+            relays: None,
         }
+    }
+
+    /// Relays on another runtime than the one that runs the TCP/IP stack. It
+    /// should be the one with the QUIC connection.
+    pub fn relays_on(mut self, runtime: Handle) -> Self {
+        self.relays = Some(runtime);
+        self
+    }
+
+    fn spawn_relay(&self, relay: impl Future<Output = ()> + Send + 'static) {
+        match &self.relays {
+            Some(runtime) => runtime.spawn(relay),
+            None => tokio::spawn(relay),
+        };
     }
 
     pub async fn accept_loop(
@@ -356,7 +375,7 @@ impl Tun {
                     };
 
                     let tun_instance = self.clone();
-                    tokio::spawn(async move {
+                    self.spawn_relay(async move {
                         let remote_addr = stream.remote_addr();
                         if let Err(err) = tun_instance.relay_tcp_stream(stream).await {
                             error!(
@@ -553,7 +572,7 @@ impl Tun {
                 entry.insert(sender);
 
                 #[cfg(feature = "datagram")]
-                tokio::spawn(self.clone().relay_udp_flow(
+                self.spawn_relay(self.clone().relay_udp_flow(
                     receiver,
                     writer,
                     active_sessions.clone(),

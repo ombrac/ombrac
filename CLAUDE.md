@@ -88,7 +88,7 @@ Streams implement `Stream`, which reads and writes `Bytes` without copying them.
 The only current implementation is QUIC (`quic/` module) backed by `ombrac-quic` + `rustls` + `aws-lc-rs`.
 
 - `io.rs` — `relay()` passes data between a local connection and a tunnel stream, with half-close
-- `worker.rs` — `Worker`, a thread with its own single-threaded runtime. A connection and everything it relays stay on one worker, which is what makes a single connection fast: nothing waits for a lock or wakes another thread
+- `worker.rs` — `Worker`, a thread with its own single-threaded runtime. A connection and everything it relays stay on one worker, which is what makes a single connection fast: nothing waits for a lock or wakes another thread. The TCP/IP stack of the TUN endpoint has a worker of its own, as it takes more time than the tunnel
 - `quic/server.rs` — `Listener::bind` opens one `SO_REUSEPORT` socket per worker (Linux and Android)
 - `quic/route.rs` — connection IDs name their worker, so packets reach it after a client has changed its address
 

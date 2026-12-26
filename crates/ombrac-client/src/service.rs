@@ -315,6 +315,22 @@ impl OmbracClient {
     async fn endpoint_tun_accept_loop(
         config: Arc<ServiceConfig>,
         ombrac: Arc<Client<QuicClient, QuicConnection>>,
+        shutdown_rx: broadcast::Receiver<()>,
+    ) -> Result<()> {
+        // The TCP/IP stack of the endpoint takes more time than the tunnel, so
+        // it gets a thread of its own. The relays stay with the connection.
+        let relays = tokio::runtime::Handle::current();
+        let thread = Worker::spawn("ombrac-tun")?;
+        thread
+            .run(Self::run_tun_endpoint(config, ombrac, relays, shutdown_rx))
+            .await?
+    }
+
+    #[cfg(feature = "endpoint-tun")]
+    async fn run_tun_endpoint(
+        config: Arc<ServiceConfig>,
+        ombrac: Arc<Client<QuicClient, QuicConnection>>,
+        relays: tokio::runtime::Handle,
         mut shutdown_rx: broadcast::Receiver<()>,
     ) -> Result<()> {
         use crate::endpoint::tun::{AsyncDevice, DEFAULT_MTU, Tun, TunConfig};
@@ -395,7 +411,7 @@ impl OmbracClient {
             tun_config.disable_udp_443 = value;
         };
 
-        let tun = Tun::new(tun_config.into(), ombrac);
+        let tun = Tun::new(tun_config.into(), ombrac).relays_on(relays);
         let shutdown_signal = async {
             let _ = shutdown_rx.recv().await;
         };
