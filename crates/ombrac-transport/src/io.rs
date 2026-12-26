@@ -273,10 +273,10 @@ impl Download {
 /// rather than string-matching, so it is robust across changes of the message.
 pub fn is_clean_stream_close(error: &io::Error) -> bool {
     #[cfg(feature = "quic")]
-    if let Some(inner) = error.get_ref() {
-        if let Some(write_err) = inner.downcast_ref::<ombrac_quic::WriteError>() {
-            return matches!(write_err, ombrac_quic::WriteError::Stopped(code) if *code == ombrac_quic::VarInt::from(0u32));
-        }
+    if let Some(inner) = error.get_ref()
+        && let Some(write_err) = inner.downcast_ref::<ombrac_quic::WriteError>()
+    {
+        return matches!(write_err, ombrac_quic::WriteError::Stopped(code) if *code == ombrac_quic::VarInt::from(0u32));
     }
     #[cfg(not(feature = "quic"))]
     let _ = error;

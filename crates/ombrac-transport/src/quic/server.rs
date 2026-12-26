@@ -269,7 +269,6 @@ async fn accept_loop(
                             debug!("Accept connection from {}", connection.remote_address());
                             if sender_clone.send(connection).await.is_err() {
                                 warn!("Connection receiver is closed, stopping accept loop");
-                                return;
                             }
                         }
                         Err(_err) => {
