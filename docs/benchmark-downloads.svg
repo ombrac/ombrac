@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 468" width="960" height="468" role="img" aria-labelledby="t" font-family="system-ui,-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="12">
+<title id="t">Download speed in Mbit/s through each tunnel on three emulated networks</title>
+<rect width="960" height="468" rx="6" fill="#ffffff"/>
+<text x="16" y="28" font-size="16" font-weight="600" fill="#191919">Download speed, Mbit/s</text>
+<text x="16" y="47" fill="#666666">Median of 5 runs. More is better. Each network has its own scale.</text>
+<text x="16" y="84" font-size="13" font-weight="600" fill="#191919">One download</text>
+<text x="118" y="84" fill="#666666">shadowsocks and no tunnel are limited on the first two networks by the default TCP send buffer of Linux</text>
+<text x="128" y="104" fill="#666666">30 ms, 1 Gbit/s</text>
+<text x="118" y="128" text-anchor="end" fill="#191919" font-weight="600">ombrac</text>
+<path d="M128 116h192.0a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-192.0z" fill="#257de0"/>
+<text x="330.0" y="128" fill="#191919" font-weight="600">955</text>
+<text x="118" y="152" text-anchor="end" fill="#666666">ombrac v0.7.13</text>
+<path d="M128 140h56.9a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-56.9z" fill="#b8b8b8"/>
+<text x="194.9" y="152" fill="#191919">297</text>
+<text x="118" y="176" text-anchor="end" fill="#666666">Hysteria 2</text>
+<path d="M128 164h187.3a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-187.3z" fill="#b8b8b8"/>
+<text x="325.3" y="176" fill="#191919">932</text>
+<text x="118" y="200" text-anchor="end" fill="#666666">TUIC (BBR)</text>
+<path d="M128 188h185.1a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-185.1z" fill="#b8b8b8"/>
+<text x="323.1" y="200" fill="#191919">921</text>
+<text x="118" y="224" text-anchor="end" fill="#666666">shadowsocks</text>
+<path d="M128 212h149.8a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-149.8z" fill="#b8b8b8"/>
+<text x="287.8" y="224" fill="#191919">749</text>
+<text x="118" y="248" text-anchor="end" fill="#666666">no tunnel</text>
+<path d="M128 236h142.3a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-142.3z" fill="#b8b8b8"/>
+<text x="280.3" y="248" fill="#191919">713</text>
+<line x1="128" x2="128" y1="112" y2="256" stroke="#666666" stroke-width="1"/>
+<text x="408" y="104" fill="#666666">150 ms, 1 Gbit/s, 0.1% loss</text>
+<path d="M408 116h192.0a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-192.0z" fill="#257de0"/>
+<text x="610.0" y="128" fill="#191919" font-weight="600">231</text>
+<path d="M408 140h32.2a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-32.2z" fill="#b8b8b8"/>
+<text x="450.2" y="152" fill="#191919">43</text>
+<path d="M408 164h171.9a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-171.9z" fill="#b8b8b8"/>
+<text x="589.9" y="176" fill="#191919">207</text>
+<path d="M408 188h136.9a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-136.9z" fill="#b8b8b8"/>
+<text x="554.9" y="200" fill="#191919">166</text>
+<path d="M408 212h78.9a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-78.9z" fill="#b8b8b8"/>
+<text x="496.9" y="224" fill="#191919">98</text>
+<path d="M408 236h81.0a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-81.0z" fill="#b8b8b8"/>
+<text x="499.0" y="248" fill="#191919">100</text>
+<line x1="408" x2="408" y1="112" y2="256" stroke="#666666" stroke-width="1"/>
+<text x="688" y="104" fill="#666666">200 ms, 200 Mbit/s, 1% loss</text>
+<path d="M688 116h192.0a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-192.0z" fill="#257de0"/>
+<text x="890.0" y="128" fill="#191919" font-weight="600">118</text>
+<path d="M688 140h35.3a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-35.3z" fill="#b8b8b8"/>
+<text x="733.3" y="152" fill="#191919">24</text>
+<path d="M688 164h170.1a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-170.1z" fill="#b8b8b8"/>
+<text x="868.1" y="176" fill="#191919">105</text>
+<path d="M688 188h148.7a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-148.7z" fill="#b8b8b8"/>
+<text x="846.7" y="200" fill="#191919">92</text>
+<path d="M688 212h96.9a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-96.9z" fill="#b8b8b8"/>
+<text x="794.9" y="224" fill="#191919">61</text>
+<path d="M688 236h91.1a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-91.1z" fill="#b8b8b8"/>
+<text x="789.1" y="248" fill="#191919">57</text>
+<line x1="688" x2="688" y1="112" y2="256" stroke="#666666" stroke-width="1"/>
+<text x="16" y="290" font-size="13" font-weight="600" fill="#191919">16 downloads</text>
+<text x="128" y="310" fill="#666666">30 ms, 1 Gbit/s</text>
+<text x="118" y="334" text-anchor="end" fill="#191919" font-weight="600">ombrac</text>
+<path d="M128 322h182.4a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-182.4z" fill="#257de0"/>
+<text x="320.4" y="334" fill="#191919" font-weight="600">951</text>
+<text x="118" y="358" text-anchor="end" fill="#666666">ombrac v0.7.13</text>
+<path d="M128 346h176.5a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-176.5z" fill="#b8b8b8"/>
+<text x="314.5" y="358" fill="#191919">921</text>
+<text x="118" y="382" text-anchor="end" fill="#666666">Hysteria 2</text>
+<path d="M128 370h179.0a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-179.0z" fill="#b8b8b8"/>
+<text x="317.0" y="382" fill="#191919">934</text>
+<text x="118" y="406" text-anchor="end" fill="#666666">TUIC (BBR)</text>
+<path d="M128 394h179.0a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-179.0z" fill="#b8b8b8"/>
+<text x="317.0" y="406" fill="#191919">934</text>
+<text x="118" y="430" text-anchor="end" fill="#666666">shadowsocks</text>
+<path d="M128 418h179.9a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-179.9z" fill="#b8b8b8"/>
+<text x="317.9" y="430" fill="#191919">938</text>
+<text x="118" y="454" text-anchor="end" fill="#666666">no tunnel</text>
+<path d="M128 442h180.0a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-180.0z" fill="#b8b8b8"/>
+<text x="318.0" y="454" fill="#191919">939</text>
+<line x1="128" x2="128" y1="318" y2="462" stroke="#666666" stroke-width="1"/>
+<text x="408" y="310" fill="#666666">150 ms, 1 Gbit/s, 0.1% loss</text>
+<path d="M408 322h179.7a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-179.7z" fill="#257de0"/>
+<text x="597.7" y="334" fill="#191919" font-weight="600">937</text>
+<path d="M408 346h99.6a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-99.6z" fill="#b8b8b8"/>
+<text x="517.6" y="358" fill="#191919">528</text>
+<path d="M408 370h123.2a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-123.2z" fill="#b8b8b8"/>
+<text x="541.2" y="382" fill="#191919">649</text>
+<path d="M408 394h96.0a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-96.0z" fill="#b8b8b8"/>
+<text x="514.0" y="406" fill="#191919">510</text>
+<path d="M408 418h181.3a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-181.3z" fill="#b8b8b8"/>
+<text x="599.3" y="430" fill="#191919">945</text>
+<path d="M408 442h181.3a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-181.3z" fill="#b8b8b8"/>
+<text x="599.3" y="454" fill="#191919">945</text>
+<line x1="408" x2="408" y1="318" y2="462" stroke="#666666" stroke-width="1"/>
+<text x="688" y="310" fill="#666666">200 ms, 200 Mbit/s, 1% loss</text>
+<path d="M688 322h170.8a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-170.8z" fill="#257de0"/>
+<text x="868.8" y="334" fill="#191919" font-weight="600">187</text>
+<path d="M688 346h163.7a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-163.7z" fill="#b8b8b8"/>
+<text x="861.7" y="358" fill="#191919">180</text>
+<path d="M688 370h138.0a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-138.0z" fill="#b8b8b8"/>
+<text x="836.0" y="382" fill="#191919">152</text>
+<path d="M688 394h145.1a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-145.1z" fill="#b8b8b8"/>
+<text x="843.1" y="406" fill="#191919">160</text>
+<path d="M688 418h185.4a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-185.4z" fill="#b8b8b8"/>
+<text x="883.4" y="430" fill="#191919">203</text>
+<path d="M688 442h182.2a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-182.2z" fill="#b8b8b8"/>
+<text x="880.2" y="454" fill="#191919">200</text>
+<line x1="688" x2="688" y1="318" y2="462" stroke="#666666" stroke-width="1"/>
+</svg>

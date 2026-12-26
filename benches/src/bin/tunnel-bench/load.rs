@@ -244,6 +244,7 @@ pub async fn latency(
         sleep(Duration::from_secs(5)).await;
     }
 
+    let bulk_start = (Instant::now(), received.load(Ordering::Relaxed));
     let deadline = Instant::now() + Duration::from_secs(secs);
     let mut probes = JoinSet::new();
     for _ in 0..parallel {
@@ -285,9 +286,11 @@ pub async fn latency(
         round_trip.extend(b);
         failed += c;
     }
+    let bulk_bytes = received.load(Ordering::Relaxed) - bulk_start.1;
     Ok(json!({
         "samples": first_byte.len(),
         "failed": failed,
+        "background_mbps": mbps(bulk_bytes, bulk_start.0.elapsed()),
         "first_byte_ms": percentiles(first_byte),
         "round_trip_ms": percentiles(round_trip),
     }))
