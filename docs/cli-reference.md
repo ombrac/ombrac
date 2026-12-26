@@ -36,6 +36,7 @@ Options:
 | `--stream-receive-window <BYTES>` | Largest per-stream receive window; caps one stream at about window / RTT | `67108864` |
 | `--receive-window <BYTES>` | Receive window for the whole connection | *(unlimited)* |
 | `--send-window <BYTES>` | Max unacknowledged bytes buffered for sending | `67108864` |
+| `--workers <NUM>` | Threads that serve clients; more than one needs Linux | *(number of CPUs)* |
 
 ### Logging
 
@@ -70,6 +71,7 @@ Options:
 |------|-------------|---------|
 | `--socks <ADDR>` | Bind address for SOCKS5 proxy | |
 | `--http <ADDR>` | Bind address for HTTP/HTTPS proxy | |
+| `--fast-open <BOOL>` | Don't wait for the server when the destination is a domain | `true` |
 | `--tun-fd <FD>` | Use a pre-existing TUN device by file descriptor | |
 | `--tun-ipv4 <CIDR>` | IPv4 address/subnet for the TUN device | |
 | `--tun-ipv6 <CIDR>` | IPv6 address/subnet for the TUN device | |

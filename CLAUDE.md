@@ -62,9 +62,11 @@ Ombrac is a TCP-over-QUIC tunnel. The workspace is organized into focused crates
 ```
 ombrac-client / ombrac-server
         ↓
-ombrac-transport  (QUIC via quinn/rustls)
+ombrac-transport  (transport traits, workers, relaying)
         ↓
-ombrac            (protocol messages, codec, UDP reassembly)
+ombrac-quic       (QUIC with rustls, derived from quinn)
+
+ombrac            (protocol messages, codec, UDP reassembly — used by client and server)
 
 ombrac-netstack   (userspace TCP/UDP stack via smoltcp — used by TUN endpoint only)
 ombrac-macros     (tracing no-op shims when `tracing` feature is off)
@@ -81,12 +83,30 @@ Transport abstraction layer. Defines three traits in `lib.rs`:
 - `Acceptor` — server side: `accept()` returns a `Connection`
 - `Connection` — bidirectional stream + optional datagram support
 
-The only current implementation is QUIC (`quic/` module) backed by `quinn` + `rustls` + `aws-lc-rs`.
+Streams implement `Stream`, which reads and writes `Bytes` without copying them.
+
+The only current implementation is QUIC (`quic/` module) backed by `ombrac-quic` + `rustls` + `aws-lc-rs`.
+
+- `io.rs` — `relay()` passes data between a local connection and a tunnel stream, with half-close
+- `worker.rs` — `Worker`, a thread with its own single-threaded runtime. A connection and everything it relays stay on one worker, which is what makes a single connection fast: nothing waits for a lock or wakes another thread
+- `quic/server.rs` — `Listener::bind` opens one `SO_REUSEPORT` socket per worker (Linux and Android)
+- `quic/route.rs` — connection IDs name their worker, so packets reach it after a client has changed its address
+
+### `crates/ombrac-quic`
+
+The QUIC implementation, derived from quinn and quinn-proto 0.11. `proto/` is the protocol without I/O, the rest is the async API on top. It differs from quinn mainly in these places:
+
+- `proto/congestion/bbr.rs` — own BBR that paces by the measured delivery rate. The simulator tests in the same file cover startup, shallow queues, changing rates and sharing
+- `proto/connection/pacing.rs` — paces at the rate of the congestion controller
+- `proto/connection/send_buffer.rs`, `assembler.rs` — no linear searches, and little memory after losses
+- `proto/connection/streams/recv.rs` — receive windows grow while the path needs it
+
+Changes here affect throughput easily. Compare before and after with `benches/tunnel/run.py`.
 
 ### `crates/ombrac-client`
 
 Client library and binary. Key modules:
-- `connection/` — `ClientConnection` handles authentication handshake (sends `ClientHello`, waits for `ServerAuthResponse`), automatic reconnection with exponential backoff (1s–60s), and per-stream `ClientConnect` negotiation
+- `connection/` — `ClientConnection` handles authentication handshake (sends `ClientHello`, waits for `ServerAuthResponse`), automatic reconnection with exponential backoff (1s–60s), and per-stream `ClientConnect` negotiation. `open_early()` returns before the server has answered, `open_bidirectional()` after
 - `client.rs` — `Client<T, C>` wraps `ClientConnection` and optionally a `UdpDispatcher` for datagram mode
 - `endpoint/` — SOCKS5, HTTP/HTTPS proxy, and TUN device endpoints that feed into `Client`
 - `service.rs` — `OmbracClient` high-level API that wires config → QUIC transport → `Client` → endpoints
@@ -118,8 +138,9 @@ Both `ombrac-client` and `ombrac-server` share the same feature structure:
 
 **Per-request (stream mode):**
 1. Client opens new bidirectional stream → sends `ClientMessage::Connect(address)`
-2. Server replies `ServerConnectResponse::Ok` or `Err{kind, message}`
-3. Stream becomes raw TCP proxy
+2. Client may send data right away. For TUN, plain HTTP and, with `fast_open`, for domains it does not wait for the answer
+3. Server replies `ServerConnectResponse::Ok` or `Err{kind, message}`
+4. Stream becomes raw TCP proxy. Each direction ends on its own; a reset means that data is missing
 
 **UDP (datagram mode):**
 - Client sends `UdpPacket` datagrams; large packets are fragmented and reassembled on the server side using `reassembly.rs`
