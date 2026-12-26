@@ -209,6 +209,10 @@ def throughput(direction, streams):
 
 
 CASES = {
+    # What one download gets done in its first two seconds, such as a web page.
+    "start-1": lambda opts: [
+        "throughput", "--direction", "download", "--streams", 1, "--secs", 2, "--warmup", 0,
+    ],
     "down-1": throughput("download", 1),
     "down-16": throughput("download", 16),
     "down-100": throughput("download", 100),
@@ -577,7 +581,7 @@ def command_report(opts):
     ):
         print(f"\n### {scenario}, {case}\n")
         rows = groups[scenario, case]
-        if case.startswith(("down", "up")):
+        if case.startswith(("start", "down", "up")):
             print("| Subject | Mbps | Client CPU s/GB | Server CPU s/GB "
                   "| Client peak MiB | Server peak MiB | Runs |")
             columns = [
