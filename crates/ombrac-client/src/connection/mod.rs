@@ -252,6 +252,12 @@ where
         self.transport.rebind().await
     }
 
+    /// Closes the connection and waits until the server has been told, which
+    /// lets the server free what it holds for this client right away.
+    pub async fn close(&self) {
+        self.transport.close().await
+    }
+
     /// A wrapper function that adds retry/reconnect logic to a connection operation.
     ///
     /// It executes the provided `operation`. If the operation fails with a

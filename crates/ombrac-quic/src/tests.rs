@@ -124,7 +124,13 @@ fn local_addr() {
     let runtime = rt_basic();
     let ep = {
         let _guard = runtime.enter();
-        Endpoint::new(Default::default(), None, socket, Arc::new(TokioRuntime)).unwrap()
+        Endpoint::new(
+            Default::default(),
+            None,
+            socket,
+            Arc::new(TokioRuntime::current().unwrap()),
+        )
+        .unwrap()
     };
     assert_eq!(
         addr,
@@ -299,7 +305,7 @@ impl EndpointFactory {
             self.endpoint_config.clone(),
             Some(server_config),
             UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap(),
-            Arc::new(TokioRuntime),
+            Arc::new(TokioRuntime::current().unwrap()),
         )
         .unwrap();
         let mut client_config = ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
@@ -509,7 +515,7 @@ fn run_echo(args: EchoArgs) {
                 Default::default(),
                 Some(server_config),
                 server_sock,
-                Arc::new(TokioRuntime),
+                Arc::new(TokioRuntime::current().unwrap()),
             )
             .unwrap()
         };

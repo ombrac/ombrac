@@ -11,6 +11,7 @@ use ombrac_transport::quic::TransportConfig as QuicTransportConfig;
 use ombrac_transport::quic::client::Client as QuicClient;
 use ombrac_transport::quic::client::Config as QuicConfig;
 use ombrac_transport::quic::error::Error as QuicError;
+use ombrac_transport::worker::Worker;
 
 use crate::client::Client;
 use crate::config::{ServiceConfig, TlsMode};
@@ -77,10 +78,13 @@ macro_rules! require_config {
 /// # Ok(())
 /// # }
 /// ```
+///
+/// The client runs on a thread of its own, which ends when this is dropped.
 pub struct OmbracClient {
     client: Arc<Client<QuicClient, QuicConnection>>,
     handles: Vec<JoinHandle<()>>,
     shutdown_tx: broadcast::Sender<()>,
+    worker: Worker,
 }
 
 impl OmbracClient {
@@ -101,6 +105,25 @@ impl OmbracClient {
     /// A configured `OmbracClient` instance ready to use, or an error
     /// if configuration is invalid or client setup fails.
     pub async fn build(config: Arc<ServiceConfig>) -> Result<Self> {
+        let (shutdown_tx, _) = broadcast::channel(1);
+        let worker = Worker::spawn("ombrac-client")?;
+        let (client, handles) = worker
+            .run(Self::start(config, shutdown_tx.clone()))
+            .await??;
+
+        Ok(OmbracClient {
+            client,
+            handles,
+            shutdown_tx,
+            worker,
+        })
+    }
+
+    /// Connects and starts the endpoints, on the runtime this is called from.
+    async fn start(
+        config: Arc<ServiceConfig>,
+        shutdown_tx: broadcast::Sender<()>,
+    ) -> Result<(Arc<Client<QuicClient, QuicConnection>>, Vec<JoinHandle<()>>)> {
         // Build QUIC client from config
         let transport = quic_client_from_config(&config).await?;
 
@@ -118,7 +141,6 @@ impl OmbracClient {
         );
 
         let mut _handles = Vec::new();
-        let (shutdown_tx, _) = broadcast::channel(1);
 
         // Start HTTP endpoint if configured
         #[cfg(feature = "endpoint-http")]
@@ -170,11 +192,10 @@ impl OmbracClient {
             ));
         }
 
-        Ok(OmbracClient {
-            client,
-            handles: _handles,
-            shutdown_tx,
-        })
+        // Only the endpoints use this.
+        drop(shutdown_tx);
+
+        Ok((client, _handles))
     }
 
     /// Rebind the transport to a new socket to ensure a clean state for reconnection.
@@ -225,6 +246,9 @@ impl OmbracClient {
                 error!("task failed to shut down cleanly: {:?}", _err);
             }
         }
+
+        let client = self.client;
+        let _ = self.worker.run(async move { client.close().await }).await;
     }
 
     #[cfg(any(

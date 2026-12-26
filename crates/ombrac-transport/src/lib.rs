@@ -8,6 +8,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 pub mod io;
 #[cfg(feature = "quic")]
 pub mod quic;
+pub mod worker;
 
 #[auto_impl(&, Arc, Box)]
 pub trait Initiator: Send + Sync + 'static {
@@ -16,6 +17,11 @@ pub trait Initiator: Send + Sync + 'static {
     fn local_addr(&self) -> Result<SocketAddr>;
     fn rebind(&self) -> impl Future<Output = Result<()>> + Send;
     fn connect(&self) -> impl Future<Output = Result<Self::Connection>> + Send;
+
+    /// Closes all connections and waits until the peer has been told.
+    fn close(&self) -> impl Future<Output = ()> + Send {
+        async {}
+    }
 }
 
 #[auto_impl(&, Arc, Box)]

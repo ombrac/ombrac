@@ -58,6 +58,11 @@ pub struct TransportConfig {
     /// Maximum unacknowledged bytes (whole connection) to buffer for sending [default: 20971520]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub send_window: Option<u64>,
+
+    /// Threads that serve clients, each with its own socket. A client stays on
+    /// one of them. More than one needs Linux [default: number of CPUs]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workers: Option<usize>,
 }
 
 impl TransportConfig {
@@ -108,6 +113,13 @@ impl TransportConfig {
     pub fn send_window(&self) -> u64 {
         self.send_window.unwrap_or(DEFAULT_SEND_WINDOW)
     }
+
+    /// Get the number of threads with default
+    pub fn workers(&self) -> usize {
+        self.workers.unwrap_or_else(|| {
+            std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+        })
+    }
 }
 
 impl Default for TransportConfig {
@@ -127,6 +139,7 @@ impl Default for TransportConfig {
             stream_receive_window: Some(DEFAULT_STREAM_RECEIVE_WINDOW),
             receive_window: None,
             send_window: Some(DEFAULT_SEND_WINDOW),
+            workers: None,
         }
     }
 }
@@ -332,6 +345,7 @@ impl ConfigBuilder {
                 .or(base.stream_receive_window),
             receive_window: override_config.receive_window.or(base.receive_window),
             send_window: override_config.send_window.or(base.send_window),
+            workers: override_config.workers.or(base.workers),
         }
     }
 
@@ -561,6 +575,7 @@ mod tests {
     #[test]
     fn transport_config_accessors_apply_defaults_on_none() {
         let cfg = TransportConfig {
+            workers: None,
             tls_mode: None,
             ca_cert: None,
             tls_cert: None,

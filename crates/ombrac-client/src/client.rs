@@ -122,6 +122,11 @@ where
         self.connection.rebind().await
     }
 
+    /// Closes the connection to the server.
+    pub async fn close(&self) {
+        self.connection.close().await
+    }
+
     /// Returns a clone-able handle to client-side runtime metrics.
     pub fn metrics(&self) -> Metrics {
         self.connection.metrics()

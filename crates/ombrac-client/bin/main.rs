@@ -19,7 +19,8 @@ fn main() {
     #[cfg(feature = "tracing")]
     ombrac_client::logging::init_for_binary(&config.logging);
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    // The client runs on threads of its own. This one only waits for a signal.
+    let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();

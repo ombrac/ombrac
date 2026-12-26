@@ -1,3 +1,4 @@
+mod route;
 mod stream;
 
 pub mod client;

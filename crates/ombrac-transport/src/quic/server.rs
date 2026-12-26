@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::net::UdpSocket;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use ombrac_macros::{debug, error, warn};
@@ -10,6 +11,7 @@ use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tokio::sync::watch;
 
 use super::error::{Error, Result};
+use super::route::{Route, RoutedSocket};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -109,25 +111,73 @@ impl Default for Config {
     }
 }
 
-pub struct Server {
-    endpoint: Arc<ombrac_quic::Endpoint>,
-    receiver: Receiver<ombrac_quic::Connection>,
-    shutdown_sender: watch::Sender<()>,
+/// A socket with everything that is needed to accept connections on it.
+///
+/// Not bound to a runtime yet, so that it can be handed to a [`Worker`].
+///
+/// [`Worker`]: crate::worker::Worker
+pub struct Listener {
+    socket: UdpSocket,
+    route: Option<Route>,
+    server_config: ombrac_quic::ServerConfig,
+    endpoint_config: ombrac_quic::EndpointConfig,
 }
 
-impl Server {
-    pub async fn new(socket: UdpSocket, config: Config) -> Result<Self> {
-        super::enlarge_receive_buffer(&socket);
-
+impl Listener {
+    /// Binds one listener for every worker, all on the same address.
+    ///
+    /// The kernel spreads clients over them. Only Linux and Android do that, so
+    /// there is a single listener on other systems, whatever `workers` says.
+    pub fn bind(addr: SocketAddr, config: &Config, workers: usize) -> Result<Vec<Self>> {
+        let sockets = bind_sockets(addr, workers.clamp(1, MAX_WORKERS.into()))?;
+        // Sessions and tokens issued by one worker are valid for all.
         let server_config = config.build_server_config()?;
         let endpoint_config = config.build_endpoint_config()?;
 
+        if sockets.len() == 1 {
+            return Ok(sockets
+                .into_iter()
+                .map(|socket| Self {
+                    socket,
+                    route: None,
+                    server_config: server_config.clone(),
+                    endpoint_config: endpoint_config.clone(),
+                })
+                .collect());
+        }
+
+        let routes = Route::between(sockets.len() as u8);
+        Ok(sockets
+            .into_iter()
+            .zip(routes)
+            .map(|(socket, route)| {
+                let mut endpoint_config = endpoint_config.clone();
+                let generator = route.cid_generator();
+                endpoint_config.cid_generator(move || Box::new(generator.clone()));
+                Self {
+                    socket,
+                    route: Some(route),
+                    server_config: server_config.clone(),
+                    endpoint_config,
+                }
+            })
+            .collect())
+    }
+
+    /// Starts to accept connections, on the runtime this is called from.
+    pub fn start(self) -> Result<Server> {
+        super::enlarge_receive_buffer(&self.socket);
+
         let runtime = ombrac_quic::default_runtime()
-            .ok_or_else(|| io::Error::other("No async runtime found"))?;
+            .ok_or_else(|| io::Error::other("no async runtime found"))?;
+        let mut socket = runtime.wrap_udp_socket(self.socket)?;
+        if let Some(route) = self.route {
+            socket = Arc::new(RoutedSocket::new(socket, route));
+        }
         let endpoint = Arc::new(ombrac_quic::Endpoint::new_with_abstract_socket(
-            endpoint_config,
-            Some(server_config),
-            runtime.wrap_udp_socket(socket)?,
+            self.endpoint_config,
+            Some(self.server_config),
+            socket,
             runtime,
         )?);
 
@@ -136,13 +186,71 @@ impl Server {
 
         tokio::spawn(accept_loop(endpoint.clone(), sender, shutdown_receiver));
 
-        Ok(Self {
+        Ok(Server {
             endpoint,
             receiver,
             shutdown_sender,
         })
     }
 }
+
+/// One byte of a connection ID names the worker.
+const MAX_WORKERS: u8 = u8::MAX;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn bind_sockets(addr: SocketAddr, count: usize) -> io::Result<Vec<UdpSocket>> {
+    // Sockets that share a port accept further ones from any process of the
+    // same user. Bind without sharing first, so that a second server on this
+    // port fails to start as usual, and does not take half of the clients.
+    let first = UdpSocket::bind(addr)?;
+    if count == 1 {
+        return Ok(vec![first]);
+    }
+    let addr = first.local_addr()?;
+    drop(first);
+
+    (0..count)
+        .map(|_| {
+            let domain = socket2::Domain::for_address(addr);
+            let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, None)?;
+            socket.set_reuse_port(true)?;
+            socket.bind(&addr.into())?;
+            Ok(socket.into())
+        })
+        .collect()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn bind_sockets(addr: SocketAddr, _count: usize) -> io::Result<Vec<UdpSocket>> {
+    Ok(vec![UdpSocket::bind(addr)?])
+}
+
+pub struct Server {
+    endpoint: Arc<ombrac_quic::Endpoint>,
+    receiver: Receiver<ombrac_quic::Connection>,
+    shutdown_sender: watch::Sender<()>,
+}
+
+impl Server {
+    pub async fn new(socket: UdpSocket, config: Config) -> Result<Self> {
+        Listener {
+            socket,
+            route: None,
+            server_config: config.build_server_config()?,
+            endpoint_config: config.build_endpoint_config()?,
+        }
+        .start()
+    }
+
+    /// Closes all connections and waits until the clients have been told, or
+    /// until the time is over.
+    pub async fn close(&self, limit: Duration) {
+        self.endpoint.close(0u32.into(), CLOSE_REASON);
+        let _ = tokio::time::timeout(limit, self.endpoint.wait_idle()).await;
+    }
+}
+
+const CLOSE_REASON: &[u8] = b"Server shutting down";
 
 async fn accept_loop(
     endpoint: Arc<ombrac_quic::Endpoint>,
@@ -171,7 +279,7 @@ async fn accept_loop(
                 });
             }
             _ = shutdown_receiver.changed() => {
-                endpoint.close(0u32.into(), b"Server shutting down");
+                endpoint.close(0u32.into(), CLOSE_REASON);
                 break;
             }
         }

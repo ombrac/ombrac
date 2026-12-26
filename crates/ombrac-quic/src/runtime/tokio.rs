@@ -9,25 +9,38 @@ use std::{
 
 use tokio::{
     io::Interest,
+    runtime::Handle,
     time::{Sleep, sleep_until},
 };
 
 use super::{AsyncTimer, AsyncUdpSocket, Runtime, UdpPollHelper};
 
 /// A Quinn runtime for Tokio
+///
+/// Tasks and sockets belong to the runtime that this was created on, also when they are created
+/// from another one later.
 #[derive(Debug)]
-pub struct TokioRuntime;
+pub struct TokioRuntime(Handle);
+
+impl TokioRuntime {
+    /// The runtime that this is called from, if any
+    pub fn current() -> Option<Self> {
+        Handle::try_current().ok().map(Self)
+    }
+}
 
 impl Runtime for TokioRuntime {
     fn new_timer(&self, t: Instant) -> Pin<Box<dyn AsyncTimer>> {
+        let _guard = self.0.enter();
         Box::pin(sleep_until(t.into()))
     }
 
     fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
-        tokio::spawn(future);
+        self.0.spawn(future);
     }
 
     fn wrap_udp_socket(&self, sock: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+        let _guard = self.0.enter();
         Ok(Arc::new(UdpSocket {
             inner: udp::UdpSocketState::new((&sock).into())?,
             io: tokio::net::UdpSocket::from_std(sock)?,

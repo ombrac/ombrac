@@ -2,6 +2,7 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ombrac_macros::{debug, info, warn};
 
@@ -98,6 +99,9 @@ impl Config {
     }
 }
 
+const CLOSE_REASON: &[u8] = b"Client shutting down";
+const CLOSE_LIMIT: Duration = Duration::from_millis(500);
+
 pub struct Client {
     config: Config,
     endpoint: ombrac_quic::Endpoint,
@@ -185,6 +189,12 @@ impl crate::Initiator for Client {
 
     async fn connect(&self) -> io::Result<Self::Connection> {
         Client::connect(self).await.map_err(io::Error::other)
+    }
+
+    async fn close(&self) {
+        self.endpoint.close(0u32.into(), CLOSE_REASON);
+        // An answer may never come, for example without a network.
+        let _ = tokio::time::timeout(CLOSE_LIMIT, self.endpoint.wait_idle()).await;
     }
 }
 

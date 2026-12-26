@@ -351,14 +351,31 @@ impl<T: Acceptor, A: Authenticator<T::Connection> + 'static> ConnectionAcceptor<
 
     /// Creates a new connection acceptor with custom connection configuration.
     pub fn with_config(acceptor: T, authenticator: A, config: Arc<ConnectionConfig>) -> Self {
-        let max_connections = config.max_connections();
+        let connections = Arc::new(Semaphore::new(config.max_connections()));
+        Self::with_shared(acceptor, authenticator, config, connections, Metrics::new())
+    }
+
+    /// Creates one of several acceptors that share the limit on connections and
+    /// the metrics.
+    pub fn with_shared(
+        acceptor: T,
+        authenticator: A,
+        config: Arc<ConnectionConfig>,
+        connections: Arc<Semaphore>,
+        metrics: Metrics,
+    ) -> Self {
         Self {
             acceptor: Arc::new(acceptor),
             authenticator: Arc::new(authenticator),
-            connection_semaphore: Arc::new(Semaphore::new(max_connections)),
+            connection_semaphore: connections,
             config,
-            metrics: Metrics::new(),
+            metrics,
         }
+    }
+
+    /// The transport that connections are accepted from.
+    pub fn transport(&self) -> &T {
+        &self.acceptor
     }
 
     /// Returns a clone-able handle to runtime metrics.
