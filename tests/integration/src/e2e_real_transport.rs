@@ -21,6 +21,7 @@ use ombrac_client::client::Client as TunnelClient;
 use ombrac_server::connection::ConnectionAcceptor;
 use ombrac_transport::quic::Connection as QuicConnection;
 use ombrac_transport::quic::client::{Client as QuicClient, Config as QuicClientCfg};
+use ombrac_transport::quic::TransportConfig as QuicTransportCfg;
 use ombrac_transport::quic::server::{Config as QuicServerCfg, Server as QuicServer};
 
 fn random_secret() -> Secret {
@@ -337,4 +338,67 @@ async fn e2e_real_quic_chunked_streaming_preserves_order() -> io::Result<()> {
 
     let _ = harness.shutdown_tx.send(());
     Ok(())
+}
+
+/// Bytes one stream accepts while the peer never reads, for given windows.
+async fn unread_bytes_accepted(server: QuicTransportCfg, client: QuicTransportCfg) -> usize {
+    use ombrac_transport::{Acceptor, Connection};
+
+    let server_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server_addr = server_udp.local_addr().unwrap();
+    let mut server_cfg = QuicServerCfg::default();
+    server_cfg.enable_self_signed = true;
+    server_cfg.transport_config(server);
+    let acceptor = QuicServer::new(server_udp, server_cfg).await.unwrap();
+
+    let mut client_cfg = QuicClientCfg::new(server_addr, "localhost".to_string());
+    client_cfg.skip_server_verification = true;
+    client_cfg.transport_config(client);
+    let initiator = QuicClient::new(client_cfg).unwrap();
+
+    let (accepted, connected) = tokio::join!(acceptor.accept(), initiator.connect());
+    let (_accepted, connected) = (accepted.unwrap(), connected.unwrap());
+    let mut stream = connected.open_bidirectional().await.unwrap();
+
+    let chunk = [0u8; 4096];
+    let mut total = 0;
+    while let Ok(n) = tokio::time::timeout(Duration::from_millis(500), stream.write(&chunk)).await {
+        total += n.unwrap();
+    }
+    total
+}
+
+#[tokio::test]
+#[ntest::timeout(60000)]
+async fn e2e_flow_control_windows_limit_unread_data() {
+    const LIMIT: u64 = 64 * 1024;
+    let config = |set: fn(&mut QuicTransportCfg)| {
+        let mut config = QuicTransportCfg::default();
+        set(&mut config);
+        config
+    };
+
+    let by_stream = config(|c| {
+        c.stream_receive_window(LIMIT).unwrap();
+    });
+    let by_connection = config(|c| {
+        c.receive_window(LIMIT).unwrap();
+    });
+    let raised = config(|c| {
+        c.stream_receive_window(4 * 1024 * 1024).unwrap();
+    });
+
+    let default = QuicTransportCfg::default;
+    assert_eq!(
+        unread_bytes_accepted(by_stream, default()).await,
+        LIMIT as usize
+    );
+    assert_eq!(
+        unread_bytes_accepted(by_connection, default()).await,
+        LIMIT as usize
+    );
+    assert_eq!(
+        unread_bytes_accepted(raised, default()).await,
+        4 * 1024 * 1024
+    );
 }

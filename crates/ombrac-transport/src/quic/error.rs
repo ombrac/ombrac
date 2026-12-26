@@ -36,6 +36,9 @@ pub enum Error {
     #[error("Invalid congestion algorithm")]
     InvalidCongestion,
 
+    #[error("Flow-control window must be greater than zero")]
+    InvalidWindow,
+
     #[error("ConnectionClosed")]
     ConnectionClosed,
 }

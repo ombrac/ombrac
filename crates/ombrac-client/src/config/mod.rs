@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
-use ombrac_transport::quic::Congestion;
+use ombrac_transport::quic::{
+    Congestion, DEFAULT_SEND_WINDOW, DEFAULT_STREAM_RECEIVE_WINDOW,
+};
 
 pub mod cli;
 pub mod json;
@@ -80,6 +82,19 @@ pub struct TransportConfig {
     /// Maximum number of bidirectional streams that can be open simultaneously [default: 100]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_streams: Option<u64>,
+
+    /// Maximum bytes (per stream) the peer may send before the application reads them.
+    /// Caps single-stream throughput at roughly `window / RTT` [default: 8388608]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_receive_window: Option<u64>,
+
+    /// Maximum bytes (whole connection) the peer may send before the application reads them [default: unlimited]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receive_window: Option<u64>,
+
+    /// Maximum unacknowledged bytes (whole connection) to buffer for sending [default: 20971520]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub send_window: Option<u64>,
 }
 
 impl Default for TransportConfig {
@@ -98,6 +113,9 @@ impl Default for TransportConfig {
             idle_timeout: Some(30000),
             keep_alive: Some(8000),
             max_streams: Some(100),
+            stream_receive_window: Some(DEFAULT_STREAM_RECEIVE_WINDOW),
+            receive_window: None,
+            send_window: Some(DEFAULT_SEND_WINDOW),
         }
     }
 }
@@ -319,6 +337,11 @@ impl ConfigBuilder {
             idle_timeout: override_config.idle_timeout.or(base.idle_timeout),
             keep_alive: override_config.keep_alive.or(base.keep_alive),
             max_streams: override_config.max_streams.or(base.max_streams),
+            stream_receive_window: override_config
+                .stream_receive_window
+                .or(base.stream_receive_window),
+            receive_window: override_config.receive_window.or(base.receive_window),
+            send_window: override_config.send_window.or(base.send_window),
         }
     }
 
@@ -437,6 +460,9 @@ mod tests {
         assert_eq!(cfg.transport.keep_alive, Some(8000));
         assert_eq!(cfg.transport.max_streams, Some(100));
         assert_eq!(cfg.transport.zero_rtt, Some(false));
+        assert_eq!(cfg.transport.stream_receive_window, Some(8 * 1024 * 1024));
+        assert_eq!(cfg.transport.receive_window, None);
+        assert_eq!(cfg.transport.send_window, Some(20 * 1024 * 1024));
     }
 
     #[test]
@@ -608,5 +634,46 @@ mod tests {
             cfg.endpoint.socks.unwrap().to_string(),
             "127.0.0.1:1080"
         );
+    }
+
+    #[test]
+    fn flow_control_windows_merge_from_json_and_cli() {
+        let json = json::JsonConfig::from_json_str(
+            r#"{
+                "secret": "k",
+                "server": "s:1",
+                "transport": {
+                    "stream_receive_window": 8388608,
+                    "receive_window": 20971520
+                }
+            }"#,
+        )
+        .unwrap();
+        let args = <cli::Args as clap::Parser>::parse_from([
+            "ombrac",
+            "--config",
+            "unused.json",
+            "--receive-window",
+            "33554432",
+            "--send-window",
+            "67108864",
+        ]);
+        let cfg = ConfigBuilder::new()
+            .merge_json(json)
+            .merge_cli(cli::CliConfig {
+                secret: args.secret,
+                server: args.server,
+                auth_option: args.auth_option,
+                endpoint: args.endpoint.into_endpoint_config(),
+                transport: args.transport.into_transport_config(),
+                #[cfg(feature = "tracing")]
+                logging: args.logging.into_logging_config(),
+            })
+            .build()
+            .unwrap();
+
+        assert_eq!(cfg.transport.stream_receive_window, Some(8388608)); // JSON only
+        assert_eq!(cfg.transport.receive_window, Some(33554432)); // CLI wins
+        assert_eq!(cfg.transport.send_window, Some(67108864)); // CLI only
     }
 }

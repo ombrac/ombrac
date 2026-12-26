@@ -18,6 +18,28 @@ Any publicly trusted certificate works (e.g. Let's Encrypt via `certbot` or `acm
 
 For self-signed or private CA setups, generate a CA and sign a server certificate with it, then distribute the CA certificate to clients via `ca_cert`. Tools like [`rcgen`](https://github.com/rustls/rcgen) or `openssl` can automate this.
 
+## Flow-control windows
+
+A single stream cannot go faster than about `stream_receive_window / RTT`. The default of 8 MiB allows about 670 Mbps at 100 ms and 330 Mbps at 200 ms. To go faster, raise it on the **receiving** side: the client for downloads, the server for uploads.
+
+`send_window` applies to the **sending** side and limits all streams of a connection together, in the same way. Keep it at least as large as the other side's `stream_receive_window`.
+
+Windows cost memory, because a stream can hold up to `stream_receive_window` bytes that nobody has read yet, and a connection up to `send_window` bytes that are not acknowledged yet. On a server with little memory and many clients, lower both.
+
+`receive_window` limits the unread bytes of all streams of a connection together. It has no limit by default, because a few paused downloads could otherwise use it up and stall every other stream.
+
+On iOS the defaults are 1250000 and 10000000 bytes, to stay within the memory limit for network extensions.
+
+## UDP receive buffer
+
+Ombrac asks the system for a 4 MiB receive buffer on its QUIC socket. Linux allows only about 200 KB unless it is told otherwise. Fast downloads then lose packets on the receiving machine, and Ombrac logs `the system limits the udp receive buffer`. To allow the full size:
+
+```bash
+sudo sysctl -w net.core.rmem_max=4194304
+```
+
+Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the setting after a reboot.
+
 ---
 
 ## Server
@@ -68,6 +90,9 @@ For self-signed or private CA setups, generate a CA and sign a server certificat
 | `idle_timeout` | integer | Idle timeout before closing connection (ms) | `30000` |
 | `keep_alive` | integer | Keep-alive interval (ms) | `8000` |
 | `max_streams` | integer | Max simultaneous bidirectional streams | `1000` |
+| `stream_receive_window` | integer | Per-stream receive window (bytes); see [Flow-control windows](#flow-control-windows) | `8388608` |
+| `receive_window` | integer | Receive window for the whole connection (bytes) | *(unlimited)* |
+| `send_window` | integer | Max unacknowledged bytes buffered for sending, whole connection | `20971520` |
 
 **`connection`**
 
@@ -154,6 +179,9 @@ For self-signed or private CA setups, generate a CA and sign a server certificat
 | `idle_timeout` | integer | Idle timeout before closing connection (ms) | `30000` |
 | `keep_alive` | integer | Keep-alive interval (ms) | `8000` |
 | `max_streams` | integer | Max simultaneous bidirectional streams | `100` |
+| `stream_receive_window` | integer | Per-stream receive window (bytes); see [Flow-control windows](#flow-control-windows) | `8388608` |
+| `receive_window` | integer | Receive window for the whole connection (bytes) | *(unlimited)* |
+| `send_window` | integer | Max unacknowledged bytes buffered for sending, whole connection | `20971520` |
 
 **`logging`**
 

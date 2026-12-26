@@ -194,6 +194,19 @@ pub struct CliTransportConfig {
     /// Maximum number of bidirectional streams that can be open simultaneously [default: 100]
     #[clap(long, help_heading = "Transport", value_name = "NUM")]
     pub max_streams: Option<u64>,
+
+    /// Maximum bytes (per stream) the peer may send before the application reads them.
+    /// Caps single-stream throughput at roughly `window / RTT` [default: 8388608]
+    #[clap(long, help_heading = "Transport", value_name = "BYTES")]
+    pub stream_receive_window: Option<u64>,
+
+    /// Maximum bytes (whole connection) the peer may send before the application reads them [default: unlimited]
+    #[clap(long, help_heading = "Transport", value_name = "BYTES")]
+    pub receive_window: Option<u64>,
+
+    /// Maximum unacknowledged bytes (whole connection) to buffer for sending [default: 20971520]
+    #[clap(long, help_heading = "Transport", value_name = "BYTES")]
+    pub send_window: Option<u64>,
 }
 
 /// CLI-specific logging configuration
@@ -222,6 +235,9 @@ impl CliTransportConfig {
             idle_timeout: self.idle_timeout,
             keep_alive: self.keep_alive,
             max_streams: self.max_streams,
+            stream_receive_window: self.stream_receive_window,
+            receive_window: self.receive_window,
+            send_window: self.send_window,
         }
     }
 }

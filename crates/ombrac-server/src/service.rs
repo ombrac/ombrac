@@ -289,6 +289,17 @@ async fn quic_server_from_config(config: &ServiceConfig) -> Result<QuicServer> {
         .max_open_bidirectional_streams(transport_cfg.max_streams())
         .map_err(map_transport_err)?;
     transport_config
+        .stream_receive_window(transport_cfg.stream_receive_window())
+        .map_err(map_transport_err)?;
+    if let Some(window) = transport_cfg.receive_window {
+        transport_config
+            .receive_window(window)
+            .map_err(map_transport_err)?;
+    }
+    transport_config
+        .send_window(transport_cfg.send_window())
+        .map_err(map_transport_err)?;
+    transport_config
         .congestion(transport_cfg.congestion(), transport_cfg.cwnd_init)
         .map_err(map_transport_err)?;
     quic_config.transport_config(transport_config);

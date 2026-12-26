@@ -270,9 +270,11 @@ name = "benches"
 version = "0.7.13"
 dependencies = [
  "bytes",
+ "clap",
  "criterion",
  "etherparse",
  "futures",
+ "libc",
  "ombrac",
  "ombrac-client",
  "ombrac-netstack",
@@ -280,6 +282,7 @@ dependencies = [
  "ombrac-transport",
  "rand 0.10.2",
  "rcgen",
+ "serde_json",
  "tokio",
  "tokio-util",
 ]
@@ -1977,6 +1980,7 @@ dependencies = [
  "rustls",
  "rustls-pemfile",
  "serde",
+ "socket2 0.6.5",
  "thiserror 2.0.19",
  "tokio",
  "tokio-util",

@@ -17,13 +17,18 @@ ombrac-transport = { workspace = true, features = ["quic", "datagram"] }
 ombrac-client = { workspace = true, features = ["datagram"] }
 ombrac-server = { workspace = true, features = ["datagram"] }
 criterion = { workspace = true, features = ["default", "async_tokio"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 tokio-util = { workspace = true, features = ["codec"] }
 bytes = { workspace = true, features = ["std"] }
 futures = { workspace = true, features = ["std"] }
 rcgen = { workspace = true, features = ["pem", "crypto", "aws_lc_rs"] }
 etherparse = { workspace = true, features = ["std"] }
-rand = { workspace = true, features = ["thread_rng"] }
+rand = { workspace = true, features = ["thread_rng", "std_rng"] }
+clap = { workspace = true, features = ["std", "derive", "help", "usage", "error-context"] }
+serde_json = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [[bench]]
 name = "throughput"

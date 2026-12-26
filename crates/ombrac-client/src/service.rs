@@ -467,6 +467,15 @@ async fn quic_client_from_config(config: &ServiceConfig) -> io::Result<QuicClien
     if let Some(max_streams) = transport_cfg.max_streams {
         transport_config.max_open_bidirectional_streams(max_streams)?;
     }
+    if let Some(window) = transport_cfg.stream_receive_window {
+        transport_config.stream_receive_window(window)?;
+    }
+    if let Some(window) = transport_cfg.receive_window {
+        transport_config.receive_window(window)?;
+    }
+    if let Some(window) = transport_cfg.send_window {
+        transport_config.send_window(window)?;
+    }
     if let Some(congestion) = transport_cfg.congestion {
         transport_config.congestion(congestion, transport_cfg.cwnd_init)?;
     }

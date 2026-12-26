@@ -103,9 +103,15 @@ pub struct Client {
     endpoint: quinn::Endpoint,
 }
 
+fn bind(addr: SocketAddr) -> io::Result<UdpSocket> {
+    let socket = UdpSocket::bind(addr)?;
+    super::enlarge_receive_buffer(&socket);
+    Ok(socket)
+}
+
 impl Client {
     pub fn new(config: Config) -> Result<Self> {
-        let socket = UdpSocket::bind(config.bind_addr)?;
+        let socket = bind(config.bind_addr)?;
         let client_config = config.build_client_config()?;
         let endpoint_config = config.build_endpoint_config()?;
 
@@ -127,8 +133,7 @@ impl Client {
     }
 
     pub fn rebind(&self) -> Result<()> {
-        self.endpoint
-            .rebind(UdpSocket::bind(self.config.bind_addr)?)?;
+        self.endpoint.rebind(bind(self.config.bind_addr)?)?;
         Ok(())
     }
 

@@ -116,6 +116,8 @@ pub struct Server {
 
 impl Server {
     pub async fn new(socket: UdpSocket, config: Config) -> Result<Self> {
+        super::enlarge_receive_buffer(&socket);
+
         let server_config = config.build_server_config()?;
         let endpoint_config = config.build_endpoint_config()?;
 
