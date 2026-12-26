@@ -420,8 +420,15 @@ mod tests {
         let start = Instant::now();
         let stream = connect_any(&[refusing().await, good]).await.unwrap();
         assert_eq!(stream.peer_addr().unwrap(), good);
-        // A failure starts the next attempt without the head start.
-        assert!(start.elapsed() < CONNECT_ATTEMPT_DELAY);
+        // A failure starts the next attempt at once. Windows retries a refused
+        // connection for about 2 s before it fails, so there the next attempt
+        // starts after the delay instead.
+        let limit = if cfg!(windows) {
+            CONNECT_ATTEMPT_DELAY * 4
+        } else {
+            CONNECT_ATTEMPT_DELAY
+        };
+        assert!(start.elapsed() < limit);
     }
 
     #[tokio::test]
