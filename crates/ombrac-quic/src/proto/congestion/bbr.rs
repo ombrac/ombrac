@@ -39,6 +39,10 @@ const PACING_MARGIN: f64 = 0.99;
 /// the queue short, this limits it when the rate turns out to be too high.
 const WINDOW_GAIN: f64 = 1.5;
 const STARTUP_WINDOW_GAIN: f64 = 2.0;
+/// If others keep a queue on the path, our share of it is our share of the bandwidth.
+const COMPETING_WINDOW_GAIN: f64 = 2.0;
+/// During startup, windows to send in a round trip at least
+const STARTUP_PACING: f64 = 1.25;
 
 /// Startup ends after this many round trips without `STARTUP_GROWTH`, or after one if a queue has
 /// built up as well.
@@ -278,6 +282,8 @@ struct Bbr {
 
     min_rtt: Option<Duration>,
     min_rtt_at: Instant,
+    /// Whether the newest acknowledged packet had to wait
+    queue: bool,
 
     aggregation: MaxFilter,
     epoch_start: Instant,
@@ -317,6 +323,7 @@ impl Bbr {
             startup_done: false,
             min_rtt: None,
             min_rtt_at: now,
+            queue: false,
             aggregation: MaxFilter::default(),
             epoch_start: now,
             epoch_acked: 0.0,
@@ -430,8 +437,7 @@ impl Bbr {
             return;
         }
         // Without a queue, something else may have held it back for a moment.
-        let queue = self.is_queue(rtt);
-        let round_trips = if queue { 1 } else { STARTUP_ROUNDS };
+        let round_trips = if self.queue { 1 } else { STARTUP_ROUNDS };
         let min_rtt = self.min_rtt.unwrap_or(rtt) + HOST_DELAY;
         if now.saturating_duration_since(self.full_bandwidth_at) > min_rtt * round_trips {
             self.startup_done = true;
@@ -557,6 +563,7 @@ impl Bbr {
         let target = self.target(match self.mode {
             Mode::ProbeRtt { .. } => PROBE_RTT_GAIN,
             Mode::Startup => STARTUP_WINDOW_GAIN,
+            _ if self.competing => COMPETING_WINDOW_GAIN,
             _ => WINDOW_GAIN,
         });
         if self.mode == Mode::Up && self.window_limit != u64::MAX {
@@ -568,10 +575,15 @@ impl Bbr {
         }
         self.window = if self.startup_done || probe_rtt {
             target.min(self.window + acked)
-        } else if self.window < target || self.sampler.delivered < self.initial_window {
-            self.window + acked
         } else {
-            self.window
+            // The first full window shows the bandwidth only when all of it has arrived. It may
+            // double like all others until then.
+            let limit = match self.round.app_limited {
+                true => target,
+                false => target.max(2 * self.initial_window),
+            };
+            let grows = !self.queue && self.window < limit;
+            self.window + if grows { acked } else { 0 }
         };
         self.window = self.window.min(self.window_limit).max(self.min_window());
     }
@@ -623,6 +635,7 @@ impl Controller for Bbr {
         let rtt = now.saturating_duration_since(sent);
         let min_rtt_expired = self.update_min_rtt(now, rtt);
 
+        self.queue = self.is_queue(rtt);
         if self.mode == Mode::Startup {
             self.update_startup(now, rtt);
         }
@@ -658,10 +671,19 @@ impl Controller for Bbr {
     }
 
     fn pacing_rate(&self) -> Option<u64> {
-        let rate = self.bandwidth().min(self.rate_limit);
+        let bandwidth = self.bandwidth().min(self.rate_limit);
         // The bandwidth is what arrives, so send as much more as gets lost by chance.
-        let rate = rate / (1.0 - self.random_loss.min(EXCESSIVE_LOSS));
-        (rate > 0.0).then_some((self.pacing_gain() * rate) as u64)
+        let rate = self.pacing_gain() * bandwidth / (1.0 - self.random_loss.min(EXCESSIVE_LOSS));
+        let floor = match (self.mode, self.min_rtt) {
+            // The bandwidth lags behind, and as long as there was little to send, it is only that
+            // of the application.
+            (Mode::Startup, Some(rtt)) => {
+                STARTUP_PACING * self.window as f64 / (rtt + HOST_DELAY).as_secs_f64()
+            }
+            _ => 0.0,
+        };
+        let rate = rate.max(floor);
+        (rate > 0.0).then_some(rate as u64)
     }
 
     fn clone_box(&self) -> Box<dyn Controller> {

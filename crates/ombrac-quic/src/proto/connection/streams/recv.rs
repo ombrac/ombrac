@@ -129,11 +129,12 @@ impl Recv {
             return None;
         };
         let elapsed = now.saturating_duration_since(start);
-        if elapsed < rtt {
-            return None;
+        if elapsed >= rtt {
+            self.measured = Some((now, read));
         }
-        self.measured = Some((now, read));
-        let round_trips = elapsed.as_secs_f64() / rtt.as_secs_f64().max(1e-6);
+        // Don't wait for the end of the round trip if this part of it shows enough. The rate may
+        // double every round trip, and the window has to stay ahead of it.
+        let round_trips = (elapsed.as_secs_f64() / rtt.as_secs_f64().max(1e-6)).max(1.0);
         let per_round_trip = (read - read_before) as f64 / round_trips;
         let window = ((per_round_trip * WINDOW_ROUND_TRIPS) as u64).min(limit);
         if window <= self.window {
@@ -277,9 +278,9 @@ impl Recv {
 ///
 /// Data that was sent takes one round trip until the sender hears that it was read. A lost packet
 /// takes another one to be sent again, and nothing after it can be read until then. If the window
-/// is no larger than that, each loss stops the transfer. The rest leaves room for the rate to grow
-/// and for packets that are lost twice.
-const WINDOW_ROUND_TRIPS: f64 = 4.0;
+/// is no larger than that, each loss stops the transfer. At the start of a transfer the rate also
+/// doubles in each of these round trips.
+const WINDOW_ROUND_TRIPS: f64 = 8.0;
 
 /// Chunks returned from [`RecvStream::read()`][crate::proto::RecvStream::read].
 ///
@@ -597,15 +598,31 @@ mod tests {
         assert_eq!(round_trip(&mut s, 50), None, "the first call only starts");
         assert_eq!(round_trip(&mut s, 10), None, "the window is large enough");
         assert_eq!(s.window, INITIAL);
-        assert_eq!(round_trip(&mut s, 100), Some(400));
-        assert_eq!(round_trip(&mut s, 400), Some(1600));
+        assert_eq!(round_trip(&mut s, 100), Some(800));
+        assert_eq!(round_trip(&mut s, 400), Some(3200));
         assert_eq!(round_trip(&mut s, 0), None, "it never shrinks");
-        assert_eq!(s.window, 1600);
+        assert_eq!(s.window, 3200);
         assert_eq!(round_trip(&mut s, 5000), Some(LIMIT));
 
         let (max, transmit) = s.max_stream_data();
         assert_eq!(max, 5560 + LIMIT);
         assert!(transmit.should_transmit());
+    }
+
+    #[test]
+    fn window_grows_before_a_round_trip_is_over() {
+        const RTT: Duration = Duration::from_millis(100);
+        let start = Instant::now();
+        let mut s = Recv::new(2000);
+        s.grow_window(start, RTT, 0, 10_000);
+        for (i, expected) in [None, None, Some(2400), Some(3200)].into_iter().enumerate() {
+            s.assembler
+                .insert(i as u64 * 100, Bytes::from_static(&[0; 100]), 100)
+                .unwrap();
+            s.assembler.read(usize::MAX);
+            let now = start + RTT / 10 * (i as u32 + 1);
+            assert_eq!(s.grow_window(now, RTT, 0, 10_000), expected);
+        }
     }
 
     #[test]
