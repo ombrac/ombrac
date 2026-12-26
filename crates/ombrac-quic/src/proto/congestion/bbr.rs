@@ -14,6 +14,8 @@
 //! - The bandwidth is also measured anew when a full round trip delivered much less while the queue
 //!   grew. Without this the queue fills up for two cycles when a link becomes slower.
 //! - After a probe that found more bandwidth, the next one follows right away.
+//! - Startup ends early when it has built a queue. Delays that vary by themselves are told apart from
+//!   one, or startup would end too early on wireless links.
 
 use std::any::Any;
 use std::collections::VecDeque;
@@ -80,6 +82,13 @@ const SLOW_ROUNDS: u32 = 2;
 /// The lowest round trip time within a round trip shows a queue if it is this much above the
 /// lowest one ever.
 const QUEUE_RTT: f64 = 1.1;
+
+/// Time over which the lowest round trip time is the one without jitter, but at most a quarter of
+/// a round trip
+const JITTER_SAMPLE: Duration = Duration::from_millis(10);
+/// Share of the round trip time that is worth to be treated as jitter, and that can be jitter
+const MIN_JITTER: f64 = 0.1;
+const MAX_JITTER: f64 = 0.5;
 
 /// Rounds for which the largest bunch of acknowledgements counts
 const AGGREGATION_ROUNDS: u64 = 10;
@@ -207,6 +216,42 @@ impl RateSampler {
     }
 }
 
+/// Tells the queue that startup builds from delays that vary by themselves, as on wireless links
+#[derive(Debug, Clone, Default)]
+struct Jitter {
+    /// Lowest round trip time of the last and of the current sample
+    lowest: [Option<Duration>; 2],
+    sample_start: Option<Instant>,
+    /// Highest round trip time so far
+    highest: Duration,
+    /// How far the round trip time fell. We send faster than the path delivers, so a queue would
+    /// only grow.
+    fell: Duration,
+}
+
+impl Jitter {
+    /// Returns the round trip time without jitter
+    fn remove(&mut self, now: Instant, rtt: Duration, min_rtt: Duration) -> Duration {
+        self.highest = self.highest.max(rtt);
+        let fell = (self.highest - rtt).min(min_rtt.mul_f64(MAX_JITTER));
+        self.fell = self.fell.max(fell);
+
+        let start = *self.sample_start.get_or_insert(now);
+        if now.saturating_duration_since(start) > JITTER_SAMPLE.min(min_rtt / 4) {
+            self.lowest = [self.lowest[1], None];
+            self.sample_start = Some(now);
+        }
+        let lowest = self.lowest[1].map_or(rtt, |lowest| lowest.min(rtt));
+        self.lowest[1] = Some(lowest);
+        let lowest = self.lowest[0].map_or(lowest, |last| last.min(lowest));
+        match self.fell >= min_rtt.mul_f64(MIN_JITTER) {
+            true => lowest.saturating_sub(self.fell),
+            // Looking at the past makes us notice a queue later.
+            false => rtt,
+        }
+    }
+}
+
 /// What happened since the current round trip began
 #[derive(Debug, Clone, Default)]
 struct Round {
@@ -282,8 +327,9 @@ struct Bbr {
 
     min_rtt: Option<Duration>,
     min_rtt_at: Instant,
-    /// Whether the newest acknowledged packet had to wait
+    /// Whether startup has built a queue
     queue: bool,
+    jitter: Jitter,
 
     aggregation: MaxFilter,
     epoch_start: Instant,
@@ -324,6 +370,7 @@ impl Bbr {
             min_rtt: None,
             min_rtt_at: now,
             queue: false,
+            jitter: Jitter::default(),
             aggregation: MaxFilter::default(),
             epoch_start: now,
             epoch_acked: 0.0,
@@ -404,7 +451,7 @@ impl Bbr {
         expired && !self.round.app_limited
     }
 
-    /// Whether a packet with this round trip time had to wait
+    /// Whether a queue is the reason for this round trip time
     fn is_queue(&self, rtt: Duration) -> bool {
         self.min_rtt
             .is_some_and(|min| rtt > min.mul_f64(QUEUE_RTT) + HOST_DELAY)
@@ -638,8 +685,10 @@ impl Controller for Bbr {
         let rtt = now.saturating_duration_since(sent);
         let min_rtt_expired = self.update_min_rtt(now, rtt);
 
-        self.queue = self.is_queue(rtt);
         if self.mode == Mode::Startup {
+            let min_rtt = self.min_rtt.unwrap_or(rtt);
+            let steady_rtt = self.jitter.remove(now, rtt, min_rtt);
+            self.queue = self.is_queue(steady_rtt);
             self.update_startup(now, rtt);
         }
         if round_ended {
@@ -778,6 +827,9 @@ mod tests {
         queue: Duration,
         /// One in this many packets is lost
         loss: Option<u64>,
+        /// Packets take up to this much longer, which changes all the time. They never overtake
+        /// each other.
+        jitter: Duration,
         /// Acknowledgements are held back and released together this often
         ack_interval: Duration,
         free_at: Instant,
@@ -797,6 +849,7 @@ mod tests {
                 rtt: Duration::from_millis(rtt_ms),
                 queue: Duration::from_millis(500),
                 loss: None,
+                jitter: Duration::ZERO,
                 ack_interval: TICK,
                 free_at: now,
                 senders: vec![Sender::new(Box::new(bbr), now)],
@@ -867,9 +920,13 @@ mod tests {
                 } else {
                     self.free_at = start + Duration::from_secs_f64(MTU as f64 / self.rate);
                 }
-                sender
-                    .packets
-                    .push_back((self.free_at + self.rtt, self.now, lost));
+                let slot = (sender.sent / 50) as f64;
+                let jitter = slot * 0.618 % 1.0;
+                let mut at = self.free_at + self.rtt + self.jitter.mul_f64(jitter);
+                if let Some(&(last, ..)) = sender.packets.back() {
+                    at = at.max(last);
+                }
+                sender.packets.push_back((at, self.now, lost));
                 sender.controller.on_sent(self.now, MTU, sender.sent);
             }
             if let Some((_, backlog)) = sender.app {
@@ -915,6 +972,14 @@ mod tests {
         // Compared to what the path holds without a queue
         let lost = link.senders[0].lost as f64 / (link.rate * 0.15);
         assert!(lost < 0.8, "lost {lost}");
+    }
+
+    #[test]
+    fn jitter_is_not_a_queue() {
+        let mut link = Link::new(50.0, 45);
+        link.jitter = Duration::from_millis(30);
+        let share = link.run(1.0)[0];
+        assert!(share > 0.8, "used {share}");
     }
 
     #[test]
