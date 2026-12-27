@@ -336,6 +336,10 @@ impl crate::Connection for ombrac_quic::Connection {
             .map_err(|_| io::Error::other("the handshake is not complete"))
     }
 
+    fn trust_peer(&self) {
+        ombrac_quic::Connection::trust_peer(self);
+    }
+
     fn early_data_rejected(&self) -> bool {
         self.zero_rtt_rejected()
     }

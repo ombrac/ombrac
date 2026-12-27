@@ -94,6 +94,11 @@ pub trait Connection: Send + Sync + 'static {
     /// they do not match its value.
     fn binding(&self) -> Result<[u8; 32]>;
 
+    /// Lifts the limits for somebody who has just connected, and may be anybody.
+    ///
+    /// To be called by a server when the client has authenticated.
+    fn trust_peer(&self) {}
+
     /// Whether the connection was closed because the server did not accept what
     /// was sent before it had answered.
     ///

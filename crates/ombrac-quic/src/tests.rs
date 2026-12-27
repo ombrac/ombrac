@@ -395,6 +395,40 @@ async fn zero_rtt() {
     endpoint.wait_idle().await;
 }
 
+#[tokio::test]
+async fn an_untrusted_peer_can_not_send_much() {
+    let _guard = subscribe();
+    const LIMIT: u64 = 100_000;
+    let mut config = TransportConfig::default();
+    config.untrusted_receive_window(LIMIT.try_into().unwrap());
+    let factory = EndpointFactory::new();
+    let (client, server) = (factory.endpoint(), factory.endpoint_with_config(config));
+    let connect = client
+        .connect(server.local_addr().unwrap(), "localhost")
+        .unwrap();
+    let accept = async { server.accept().await.unwrap().await.unwrap() };
+    let (connection, accepted) = join!(connect, accept);
+    let connection = connection.unwrap();
+
+    // Nobody reads any of these.
+    for _ in 0..5 {
+        let mut stream = connection.open_uni().await.unwrap();
+        tokio::spawn(async move { stream.write_all(&[0; LIMIT as usize]).await });
+    }
+    let received = || accepted.stats().udp_rx.bytes;
+    sleep(Duration::from_millis(500)).await;
+    assert!((LIMIT..LIMIT * 2).contains(&received()), "{}", received());
+
+    accepted.trust_peer();
+    timeout(Duration::from_secs(5), async {
+        while received() < 5 * LIMIT {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the limit was not lifted");
+}
+
 /// Connects, and waits until the client can use 0-RTT for the next connection.
 async fn connect_for_0rtt(client: &Endpoint, server: &Endpoint) -> [u8; 32] {
     let connect = client

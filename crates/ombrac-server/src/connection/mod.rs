@@ -182,6 +182,7 @@ impl<C: Connection> ClientConnectionProcessor<C> {
             return Err(error);
         }
 
+        connection.trust_peer();
         let response = ServerAuthResponse::Ok { proof };
         Self::send_auth_response(&mut control_frame, &response, auth_timeout).await?;
         Ok((auth_context, connection))

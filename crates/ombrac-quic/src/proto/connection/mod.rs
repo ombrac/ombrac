@@ -352,7 +352,7 @@ impl Connection {
                 config.max_concurrent_uni_streams,
                 config.max_concurrent_bidi_streams,
                 config.send_window,
-                config.receive_window,
+                config.initial_receive_window(),
                 config.stream_receive_window,
             ),
             datagrams: DatagramState::default(),
@@ -1455,6 +1455,11 @@ impl Connection {
     /// See [`TransportConfig::send_window()`]
     pub fn set_send_window(&mut self, send_window: u64) {
         self.streams.set_send_window(send_window);
+    }
+
+    /// See [`TransportConfig::untrusted_receive_window()`]
+    pub fn trust_peer(&mut self) {
+        self.set_receive_window(self.config.receive_window);
     }
 
     /// See [`TransportConfig::receive_window()`]

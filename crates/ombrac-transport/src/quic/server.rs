@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use ombrac_macros::{debug, error, warn};
+use ombrac_quic::VarInt;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::ServerSessionMemoryCache;
 use tokio::sync::watch;
@@ -33,12 +34,19 @@ impl Config {
             enable_zero_rtt: false,
             enable_self_signed: false,
             alpn_protocols: Vec::new(),
-            transport_config: Arc::new(ombrac_quic::TransportConfig::default()),
+            transport_config: Self::for_unknown_clients(Default::default()),
         }
     }
 
     pub fn transport_config(&mut self, config: crate::quic::TransportConfig) {
-        self.transport_config = Arc::new(config.0)
+        self.transport_config = Self::for_unknown_clients(config)
+    }
+
+    fn for_unknown_clients(
+        mut config: crate::quic::TransportConfig,
+    ) -> Arc<ombrac_quic::TransportConfig> {
+        config.0.untrusted_receive_window(UNKNOWN_CLIENT_WINDOW);
+        Arc::new(config.0)
     }
 
     /// Builds the configuration of every endpoint, and the key for their
@@ -142,6 +150,10 @@ impl Config {
         Ok(tls_config)
     }
 }
+
+/// How much a client can send before it has authenticated. That is enough for
+/// requests that do not wait for the answer of the server.
+const UNKNOWN_CLIENT_WINDOW: VarInt = VarInt::from_u32(1024 * 1024);
 
 /// How many sessions a server with 0-RTT remembers. A client gets two of them
 /// with every connection, and a session takes about 300 bytes.
