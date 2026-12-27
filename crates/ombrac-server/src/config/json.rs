@@ -58,7 +58,7 @@ impl JsonConfig {
 
 pub(crate) fn read_file(path: &std::path::Path) -> Result<String, Box<dyn Error>> {
     if !path.exists() {
-        return Err(format!("Configuration file not found: {}", path.display()).into());
+        return Err(format!("configuration file not found: {}", path.display()).into());
     }
     Ok(std::fs::read_to_string(path)?)
 }

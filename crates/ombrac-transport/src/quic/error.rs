@@ -30,16 +30,16 @@ pub enum Error {
     #[error(transparent)]
     QuinnVarInt(#[from] ombrac_quic::VarIntBoundsExceeded),
 
-    #[error("Certificate or Key must be provided when TLS is enabled")]
+    #[error("certificate or key must be provided when TLS is enabled")]
     ServerMissingCertificate,
 
-    #[error("Invalid congestion algorithm")]
+    #[error("invalid congestion algorithm")]
     InvalidCongestion,
 
-    #[error("Flow-control window must be greater than zero")]
+    #[error("flow-control window must be greater than zero")]
     InvalidWindow,
 
-    #[error("ConnectionClosed")]
+    #[error("connection closed")]
     ConnectionClosed,
 }
 

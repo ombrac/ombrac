@@ -192,15 +192,10 @@ mod tests {
         // Should fail with DNS resolution error
         // Note: Some DNS resolvers may return different error types or may timeout
         // So we check for various possible error kinds
-        if let Ok(_) = result {
+        let Err(err) = result else {
             // In some network configurations, DNS might resolve to a placeholder
             // or the test might succeed for other reasons - this is acceptable
             return;
-        }
-
-        let err = match result {
-            Ok(_) => unreachable!(),
-            Err(e) => e,
         };
         assert!(
             matches!(

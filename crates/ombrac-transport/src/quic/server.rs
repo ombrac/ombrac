@@ -329,13 +329,13 @@ async fn accept_loop(
                 tokio::spawn(async move {
                     match establish(incoming).await {
                         Ok(connection) => {
-                            debug!("Accept connection from {}", connection.remote_address());
+                            debug!("accepted connection from {}", connection.remote_address());
                             if sender_clone.send(connection).await.is_err() {
-                                warn!("Connection receiver is closed, stopping accept loop");
+                                warn!("connection receiver is closed, stopping accept loop");
                             }
                         }
-                        Err(_err) => {
-                            error!("Connection error {}", _err);
+                        Err(err) => {
+                            error!("failed to establish connection: {err}");
                         }
                     }
                 });
@@ -369,7 +369,7 @@ impl crate::Acceptor for Server {
     async fn accept(&self) -> io::Result<Self::Connection> {
         match self.receiver.recv().await {
             Ok(conn) => Ok(conn),
-            Err(_) => Err(io::Error::other("Acceptor is closed")),
+            Err(_) => Err(io::Error::other("acceptor is closed")),
         }
     }
 

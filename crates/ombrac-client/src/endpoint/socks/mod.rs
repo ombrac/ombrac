@@ -2,7 +2,7 @@
 //!
 //! A self-contained, no-authentication SOCKS5 server that bridges incoming
 //! `CONNECT` (and, with the `datagram` feature, `UDP ASSOCIATE`) requests onto
-//! the ombrac QUIC tunnel. The wire protocol lives in [`protocol`].
+//! the ombrac QUIC tunnel. The wire protocol lives in `protocol`.
 
 mod protocol;
 
@@ -69,8 +69,8 @@ impl Server {
                 result = listener.accept() => {
                     let (stream, peer) = match result {
                         Ok(pair) => pair,
-                        Err(_err) => {
-                            error!("socks: failed to accept connection: {_err}");
+                        Err(err) => {
+                            error!("socks: failed to accept connection: {err}");
                             super::pause_after_accept_error().await;
                             continue;
                         }
@@ -80,8 +80,8 @@ impl Server {
                     let client = self.client.clone();
                     let fast_open = self.fast_open;
                     tokio::spawn(async move {
-                        if let Err(_err) = handle_connection(client, stream, peer, fast_open).await {
-                            warn!("socks: connection {peer} error: {_err}");
+                        if let Err(err) = handle_connection(client, stream, peer, fast_open).await {
+                            warn!("socks: connection {peer} error: {err}");
                         }
                     });
                 }
@@ -297,8 +297,8 @@ async fn udp_relay_loop(
                 if let Some(dest) = client_addr {
                     let from = Address::try_from(from)?;
                     let packet = UdpPacket::encode_unfragmented(&from, &data);
-                    if let Err(_err) = relay_socket.send_to(&packet, dest).await {
-                        warn!("socks: failed to send udp packet to client: {_err}");
+                    if let Err(err) = relay_socket.send_to(&packet, dest).await {
+                        warn!("socks: failed to send udp packet to client: {err}");
                     }
                 } else {
                     warn!("socks: tunnel packet arrived before client, discarding");
@@ -319,8 +319,8 @@ async fn udp_relay_loop(
                 }
                 let packet = match UdpPacket::from_buf(Bytes::copy_from_slice(&buf[..len])) {
                     Ok(packet) => packet,
-                    Err(_err) => {
-                        warn!("socks: dropping malformed udp packet: {_err}");
+                    Err(err) => {
+                        warn!("socks: dropping malformed udp packet: {err}");
                         continue;
                     }
                 };

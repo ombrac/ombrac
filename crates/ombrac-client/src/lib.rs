@@ -1,11 +1,7 @@
 pub mod client;
 pub mod config;
 pub mod connection;
-#[cfg(any(
-    feature = "endpoint-default",
-    feature = "endpoint-socks",
-    feature = "endpoint-http"
-))]
+#[cfg(any(feature = "endpoint-socks", feature = "endpoint-http"))]
 pub mod endpoint;
 #[cfg(feature = "binary")]
 pub mod logging;

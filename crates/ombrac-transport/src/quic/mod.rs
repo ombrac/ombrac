@@ -202,12 +202,11 @@ fn enlarge_receive_buffer(socket: &UdpSocket) {
         return;
     }
     let _ = socket.set_recv_buffer_size(UDP_RECEIVE_BUFFER);
-    let _actual = current();
-    if _actual < UDP_RECEIVE_BUFFER {
+    let actual = current();
+    if actual < UDP_RECEIVE_BUFFER {
         info!(
             wanted = UDP_RECEIVE_BUFFER,
-            actual = _actual,
-            "the system limits the udp receive buffer, fast transfers may lose packets"
+            actual, "the system limits the udp receive buffer, fast transfers may lose packets"
         );
     }
 }
