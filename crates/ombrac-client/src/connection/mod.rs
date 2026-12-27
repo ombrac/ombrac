@@ -4,15 +4,15 @@ mod stream;
 
 use std::future::Future;
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, Guard};
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::time::Instant;
 use tokio_util::codec::Framed;
 
@@ -37,8 +37,11 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Initial backoff duration for reconnection attempts [default: 1 second]
 const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
 
-/// Maximum backoff duration for reconnection attempts [default: 60 seconds]
-const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(60);
+/// Maximum backoff duration for reconnection attempts [default: 10 seconds]
+///
+/// This is how long the client may stay offline after the server is back, and an
+/// attempt costs no more than a few packets.
+const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(10);
 
 /// Returns a multiplier in `[0.8, 1.2)` to add ±20% jitter to backoff durations.
 ///
@@ -62,16 +65,49 @@ fn next_backoff(current: Duration) -> Duration {
     Duration::from_secs_f64(capped)
 }
 
-struct ReconnectState {
-    last_attempt: Option<Instant>,
-    backoff: Duration,
+/// When to try to reconnect, and what became of the last attempt.
+struct Backoff {
+    /// Time between the start of the next attempt, if it fails, and the one after.
+    delay: Duration,
+    next_attempt: Option<Instant>,
+    /// Counts failed attempts, so that those who wait notice one.
+    failures: u64,
+    last_error: Option<(io::ErrorKind, String)>,
 }
 
-impl Default for ReconnectState {
+impl Default for Backoff {
     fn default() -> Self {
         Self {
-            last_attempt: None,
-            backoff: INITIAL_RECONNECT_BACKOFF,
+            delay: INITIAL_RECONNECT_BACKOFF,
+            next_attempt: None,
+            failures: 0,
+            last_error: None,
+        }
+    }
+}
+
+impl Backoff {
+    /// Allows an attempt right away.
+    fn reset(&mut self) {
+        self.delay = INITIAL_RECONNECT_BACKOFF;
+        self.next_attempt = None;
+    }
+
+    /// Notes that an attempt has failed.
+    ///
+    /// The delay counts from its start. An attempt that got no answer has taken
+    /// long enough, and the server may have come back just after it was asked.
+    fn failed(&mut self, started: Instant, error: &io::Error) {
+        self.next_attempt = Some(started + self.delay);
+        self.delay = next_backoff(self.delay);
+        self.failures += 1;
+        self.last_error = Some((error.kind(), error.to_string()));
+    }
+
+    fn last_error(&self) -> io::Error {
+        match &self.last_error {
+            Some((kind, message)) => io::Error::new(*kind, message.clone()),
+            None => io::ErrorKind::NotConnected.into(),
         }
     }
 }
@@ -88,7 +124,11 @@ where
     transport: T,
     connection: ArcSwap<C>,
     connection_id: AtomicU64,
-    reconnect_lock: Mutex<ReconnectState>,
+    /// Held during an attempt to reconnect.
+    reconnect_lock: Mutex<()>,
+    backoff: std::sync::Mutex<Backoff>,
+    /// Wakes those who wait for the next attempt after the backoff was reset.
+    backoff_reset: Notify,
     secret: Secret,
     options: Bytes,
     metrics: Metrics,
@@ -120,7 +160,9 @@ where
             transport,
             connection: ArcSwap::new(Arc::new(connection)),
             connection_id: AtomicU64::new(0),
-            reconnect_lock: Mutex::new(ReconnectState::default()),
+            reconnect_lock: Mutex::new(()),
+            backoff: Default::default(),
+            backoff_reset: Notify::new(),
             secret,
             options,
             metrics: Metrics::new(),
@@ -142,9 +184,18 @@ where
         &self,
         dest_addr: Address,
     ) -> io::Result<TunnelStream<C::Stream>> {
-        let mut stream = self.open_early(dest_addr).await?;
-        stream.connected().await?;
-        Ok(stream)
+        let mut stream = self.open_early(dest_addr.clone()).await?;
+        match stream.connected().await {
+            Ok(()) => Ok(stream),
+            // The connection was lost, maybe long before. That shows only now if the
+            // server was restarted. It has got nothing but the request, so ask again.
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => {
+                let mut stream = self.open_early(dest_addr).await?;
+                stream.connected().await?;
+                Ok(stream)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Opens a stream to a destination without waiting for the server, which
@@ -154,12 +205,15 @@ where
     /// destination, reading from the stream fails with the reason.
     pub async fn open_early(&self, dest_addr: Address) -> io::Result<TunnelStream<C::Stream>> {
         let request = ClientMessage::Connect(ClientConnect { address: dest_addr });
-        let request = encode_message(&request)?;
+        let request = &encode_message(&request)?;
 
-        let mut stream = self
-            .with_retry(|conn| async move { conn.open_bidirectional().await })
+        let stream = self
+            .with_retry(|conn| async move {
+                let mut stream = conn.open_bidirectional().await?;
+                stream.write_all(request).await?;
+                Ok(stream)
+            })
             .await?;
-        stream.write_all(&request).await?;
         Ok(TunnelStream::new(stream, self.metrics()))
     }
 
@@ -169,8 +223,18 @@ where
     }
 
     /// Rebind the transport to a new socket to ensure a clean state for reconnection.
+    ///
+    /// Called when the network has changed, so the next attempt to reconnect does
+    /// not wait for the backoff of the old one.
     pub async fn rebind(&self) -> io::Result<()> {
-        self.transport.rebind().await
+        self.transport.rebind().await?;
+        self.backoff().reset();
+        self.backoff_reset.notify_waiters();
+        Ok(())
+    }
+
+    fn backoff(&self) -> MutexGuard<'_, Backoff> {
+        self.backoff.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Closes the connection and waits until the server has been told, which
@@ -194,18 +258,18 @@ where
         F: Fn(Guard<Arc<C>>) -> Fut,
         Fut: Future<Output = io::Result<R>>,
     {
-        let connection = self.connection.load();
+        // The id comes first. If the connection is replaced in between, this finds
+        // that out in `reconnect` instead of replacing the new one again.
         let old_conn_id = self.connection_id.load(Ordering::Acquire);
+        let connection = self.connection.load();
 
         match operation(connection).await {
             Ok(result) => Ok(result),
             Err(e) if is_connection_error(&e) => {
-                // Log the connection error before attempting reconnection
-                // This is a system-level error that should be logged
-                log_connection_error(
-                    ErrorContext::new("with_retry")
-                        .with_details("attempting to reconnect".to_string()),
-                    &e,
+                warn!(
+                    error = %e,
+                    error_kind = ?e.kind(),
+                    "connection lost, attempting to reconnect"
                 );
                 // Attempt reconnection - if it fails, return the reconnection error
                 self.reconnect(old_conn_id).await?;
@@ -217,62 +281,62 @@ where
         }
     }
 
-    /// Handles the reconnection logic with exponential backoff.
+    /// Replaces a lost connection, with exponential backoff between the attempts.
     ///
-    /// It uses a mutex to prevent multiple tasks from trying to reconnect simultaneously.
-    /// If another task has already reconnected, this function returns immediately.
+    /// Only one task tries at a time, and the others share its result. A task that
+    /// comes while the backoff lasts waits for the next attempt.
     ///
     /// # Errors
     ///
-    /// Returns an error if:
-    /// - Reconnection is throttled (too many attempts)
-    /// - Transport rebind fails
-    /// - Authentication fails
+    /// Returns why the first attempt that ends after this was called has failed.
     async fn reconnect(&self, old_conn_id: u64) -> io::Result<()> {
-        let mut state = self.reconnect_lock.lock().await;
+        let failures = self.backoff().failures;
 
-        // Check if another task has already reconnected by comparing monotonic IDs
-        let current_conn_id = self.connection_id.load(Ordering::Acquire);
-        if current_conn_id != old_conn_id {
-            // Another task already reconnected, we're done
-            return Ok(());
-        }
+        loop {
+            // Before the backoff is read, so that no reset is missed.
+            let reset = self.backoff_reset.notified();
+            let next_attempt = {
+                let _attempt = self.reconnect_lock.lock().await;
 
-        // Apply exponential backoff if we've attempted recently
-        if let Some(last) = state.last_attempt {
-            let elapsed = last.elapsed();
-            if elapsed < state.backoff {
-                let wait_time = state.backoff - elapsed;
-                let backoff_secs = state.backoff.as_secs();
-                drop(state);
-                tokio::time::sleep(wait_time).await;
-                let err = io::Error::other("reconnect throttled");
-                log_reconnect_error(ErrorContext::new("reconnect"), &err, Some(backoff_secs));
-                return Err(err);
+                // Check if another task has already reconnected by comparing monotonic IDs
+                if self.connection_id.load(Ordering::Acquire) != old_conn_id {
+                    return Ok(());
+                }
+                let next_attempt = {
+                    let backoff = self.backoff();
+                    if backoff.failures != failures {
+                        return Err(backoff.last_error());
+                    }
+                    backoff.next_attempt
+                };
+                match next_attempt {
+                    Some(at) if at > Instant::now() => at,
+                    _ => return self.try_reconnect().await,
+                }
+            };
+
+            tokio::select! {
+                _ = tokio::time::sleep_until(next_attempt) => {}
+                _ = reset => {}
             }
         }
+    }
 
-        state.last_attempt = Some(Instant::now());
+    /// Makes one attempt to reconnect. The caller holds `reconnect_lock`.
+    async fn try_reconnect(&self) -> io::Result<()> {
+        let started = Instant::now();
         self.metrics
             .counters()
             .reconnect_attempts
             .fetch_add(1, Ordering::Relaxed);
 
-        if let Err(e) = self.transport.rebind().await {
-            state.backoff = next_backoff(state.backoff);
-            log_reconnect_error(
-                ErrorContext::new("reconnect").with_details("transport rebind failed".to_string()),
-                &e,
-                Some(state.backoff.as_secs()),
-            );
-            return Err(e);
-        }
-
-        match authenticate(&self.transport, self.secret, self.options.clone()).await {
+        let result = match self.transport.rebind().await {
+            Ok(()) => authenticate(&self.transport, self.secret, self.options.clone()).await,
+            Err(e) => Err(e),
+        };
+        match result {
             Ok(new_connection) => {
-                state.backoff = INITIAL_RECONNECT_BACKOFF;
-                state.last_attempt = None;
-
+                self.backoff().reset();
                 self.connection.store(Arc::new(new_connection));
                 self.connection_id.fetch_add(1, Ordering::Release);
                 self.metrics
@@ -282,13 +346,8 @@ where
                 Ok(())
             }
             Err(e) => {
-                state.backoff = next_backoff(state.backoff);
-                log_reconnect_error(
-                    ErrorContext::new("reconnect")
-                        .with_details("authentication failed".to_string()),
-                    &e,
-                    Some(state.backoff.as_secs()),
-                );
+                self.backoff().failed(started, &e);
+                error!(error = %e, error_kind = ?e.kind(), "reconnection failed");
                 Err(e)
             }
         }
@@ -301,8 +360,7 @@ where
     T: Initiator<Connection = C>,
     C: Connection,
 {
-    let do_auth = async {
-        let connection = transport.connect().await?;
+    let handshake = async |connection: &C| {
         let mut stream = connection.open_bidirectional().await?;
 
         let hello_message = ClientMessage::Hello(ClientHello {
@@ -320,18 +378,27 @@ where
             Some(Ok(payload)) => {
                 let response: ServerAuthResponse = protocol::decode(&payload)?;
                 match response {
-                    ServerAuthResponse::Ok => {
-                        stream.shutdown().await?;
-                        Ok(connection)
-                    }
+                    ServerAuthResponse::Ok => stream.shutdown().await,
                     ServerAuthResponse::Err => Err(io::Error::other("authentication failed")),
                 }
             }
             Some(Err(e)) => Err(e),
-            None => Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "connection closed by server during authentication",
+            None => Err(io::ErrorKind::UnexpectedEof.into()),
+        }
+    };
+    let do_auth = async {
+        let connection = transport.connect().await?;
+        match handshake(&connection).await {
+            Ok(()) => Ok(connection),
+            // The server does not say what it did not like.
+            Err(e) if is_connection_error(&e) => Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "the server closed the connection during authentication, \
+                     check that the secret and the versions match ({e})"
+                ),
             )),
+            Err(e) => Err(e),
         }
     };
 
@@ -348,65 +415,6 @@ where
 }
 
 // --- Error Handling ---
-/// Error context for connection-related operations
-struct ErrorContext {
-    operation: &'static str,
-    details: Option<String>,
-}
-
-impl ErrorContext {
-    fn new(operation: &'static str) -> Self {
-        Self {
-            operation,
-            details: None,
-        }
-    }
-
-    fn with_details(mut self, details: String) -> Self {
-        self.details = Some(details);
-        self
-    }
-}
-
-/// Logs and returns a connection error.
-///
-/// This is used for system-level connection errors that should be logged
-/// at the point of occurrence (e.g., during automatic reconnection).
-fn log_connection_error(ctx: ErrorContext, err: &io::Error) {
-    if is_connection_error(err) {
-        warn!(
-            error = %err,
-            error_kind = ?err.kind(),
-            operation = ctx.operation,
-            details = ctx.details.as_deref(),
-            "connection error detected"
-        );
-    }
-}
-
-/// Logs and returns a reconnection error.
-///
-/// This is used for system-level reconnection errors that should be logged
-/// at the point of occurrence.
-fn log_reconnect_error(ctx: ErrorContext, err: &io::Error, backoff_secs: Option<u64>) {
-    if err.kind() == io::ErrorKind::Other && err.to_string() == "reconnect throttled" {
-        warn!(
-            operation = ctx.operation,
-            backoff_secs = backoff_secs,
-            "reconnect throttled, too many attempts"
-        );
-    } else {
-        error!(
-            error = %err,
-            error_kind = ?err.kind(),
-            operation = ctx.operation,
-            backoff_secs = backoff_secs,
-            details = ctx.details.as_deref(),
-            "reconnection failed"
-        );
-    }
-}
-
 /// Checks if an `io::Error` is related to a lost connection.
 fn is_connection_error(e: &io::Error) -> bool {
     matches!(
@@ -474,7 +482,7 @@ mod tests {
     #[test]
     fn next_backoff_doubles_with_jitter_and_caps() {
         // Starting from 1s and doubling we should hit the cap quickly.
-        // Cap is 60s; check both shape and saturation.
+        // Check both shape and saturation.
         let initial = INITIAL_RECONNECT_BACKOFF;
         let after_one = next_backoff(initial);
         // doubled=2s, jitter ±20% → [1.6, 2.4)

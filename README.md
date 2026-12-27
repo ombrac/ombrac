@@ -23,7 +23,7 @@ Responses travel back through the same tunnel, making the connection full-duplex
 - TLS 1.3 encryption with optional mutual TLS — secure by default
 - BBR congestion control, stream multiplexing, 0-RTT fast reconnect
 - SOCKS5, HTTP/HTTPS proxy, and TUN device endpoints
-- Full UDP tunneling with fragment reassembly
+- UDP tunneling over QUIC datagrams
 - Automatic reconnect, configurable idle timeouts, SIGTERM-aware shutdown
 - C FFI interface for iOS/Android embedding
 

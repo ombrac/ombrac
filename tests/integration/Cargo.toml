@@ -19,7 +19,7 @@ ombrac-server = { workspace = true, features = ["full"] }
 ombrac-transport = { workspace = true }
 
 bytes = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
 curl = { workspace = true }
 ntest = { workspace = true }
 rand = { workspace = true, features = ["thread_rng"] }

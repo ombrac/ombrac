@@ -1,3 +1,5 @@
+#[cfg(feature = "datagram")]
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -5,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use dashmap::{DashMap, Entry};
+use dashmap::DashMap;
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
 use ipnet::Ipv4Net;
@@ -42,10 +44,14 @@ mod fakedns {
     use ipnet::Ipv4Net;
     use moka::future::Cache;
     use moka::notification::ListenerFuture;
+    use moka::policy::EvictionPolicy;
     use ombrac_macros::{debug, warn};
 
     const DNS_RESPONSE_TTL: u32 = 5;
     const CACHE_TTL: Duration = Duration::from_secs(DNS_RESPONSE_TTL as u64 + (7 * 24 * 60 * 60));
+    /// Hosts at the start of the network that are not used for domains. The
+    /// device itself usually has one of these addresses.
+    const FIRST_HOST: u32 = 2;
 
     #[derive(Clone)]
     pub struct FakeDns {
@@ -60,11 +66,15 @@ mod fakedns {
     impl FakeDns {
         pub fn new(ip_net: Ipv4Net) -> Self {
             let max_hosts = ip_net.hosts().count() as u32;
+            // The domains used longest ago have to make room while there still
+            // are addresses for new ones, as the caches evict with a delay.
+            let max_domains = u64::from(max_hosts.saturating_sub(max_hosts / 16 + FIRST_HOST));
             let recycled_ips = Arc::new(SegQueue::new());
-            let cursor = Arc::new(AtomicU32::new(2));
+            let cursor = Arc::new(AtomicU32::new(FIRST_HOST));
 
             let domain_to_ip: Cache<Name, Ipv4Addr> = Cache::builder()
                 .max_capacity(max_hosts as u64)
+                .eviction_policy(EvictionPolicy::lru())
                 .time_to_idle(CACHE_TTL)
                 .build();
 
@@ -82,7 +92,8 @@ mod fakedns {
             };
 
             let ip_to_domain = Cache::builder()
-                .max_capacity(max_hosts as u64)
+                .max_capacity(max_domains)
+                .eviction_policy(EvictionPolicy::lru())
                 .time_to_idle(CACHE_TTL)
                 .async_eviction_listener(listener)
                 .build();
@@ -119,8 +130,12 @@ mod fakedns {
                 }
             }
 
-            warn!("fakedns ip pool is exhausted! no recycled or new ips available");
-            None
+            self.ip_to_domain.run_pending_tasks().await;
+            let ip = self.recycled_ips.pop();
+            if ip.is_none() {
+                warn!("fakedns ip pool is exhausted! no recycled or new ips available");
+            }
+            ip
         }
 
         pub async fn handle_dns_query(&self, query_bytes: &[u8]) -> Option<Message> {
@@ -139,11 +154,25 @@ mod fakedns {
             let question = &query.queries[0];
             let domain_name = question.name();
 
-            if question.query_type() != RecordType::A {
-                let mut response = query.clone();
-                response.metadata.message_type = MessageType::Response;
-                response.metadata.response_code = ResponseCode::Refused;
-                return Some(response);
+            let mut response = query.clone();
+            response.metadata.message_type = MessageType::Response;
+            // Without this, some resolvers take an answer without records for
+            // a server that can't help them, and fail.
+            response.metadata.recursion_available = true;
+
+            match question.query_type() {
+                RecordType::A => {}
+                // Applications ask for these together with the IPv4 address. No
+                // records mean that there is only that one, while some of them
+                // take an error for a failure of the whole lookup.
+                RecordType::AAAA | RecordType::HTTPS | RecordType::SVCB => {
+                    response.metadata.response_code = ResponseCode::NoError;
+                    return Some(response);
+                }
+                _ => {
+                    response.metadata.response_code = ResponseCode::Refused;
+                    return Some(response);
+                }
             }
 
             let fake_ip = if let Some(ip) = self.domain_to_ip.get(domain_name).await {
@@ -156,8 +185,6 @@ mod fakedns {
                 new_ip
             };
 
-            let mut response = query.clone();
-            response.metadata.message_type = MessageType::Response;
             response.metadata.response_code = ResponseCode::NoError;
             let record = Record::from_rdata(
                 domain_name.clone(),
@@ -202,6 +229,55 @@ impl Default for TunConfig {
             udp_session_channel_capacity: 2048,
             disable_udp_443: false,
             mtu: DEFAULT_MTU,
+        }
+    }
+}
+
+/// A UDP packet from an application to the tunnel.
+struct OutgoingPacket {
+    data: Bytes,
+    target: Address,
+    /// Where the application has sent it to. The address of a domain is one that
+    /// the DNS server in here has made up.
+    application_addr: SocketAddr,
+}
+
+/// Finds out where the packets to one UDP socket come from, as its application
+/// sees it.
+///
+/// An application can talk to many destinations through the same socket. The
+/// server names the real address that a packet came from. That is the one to
+/// report, except when the application knows a domain by a made up address.
+#[cfg(feature = "datagram")]
+#[derive(Default)]
+struct ReplySources {
+    /// The made up address used last with each port. The port is all that a
+    /// real address has in common with it.
+    domains: HashMap<u16, SocketAddr>,
+    /// Real addresses in use although a domain has the same port.
+    direct: HashSet<SocketAddr>,
+}
+
+#[cfg(feature = "datagram")]
+impl ReplySources {
+    fn sent_to(&mut self, target: &Address, application_addr: SocketAddr) {
+        let port = application_addr.port();
+        if matches!(target, Address::Domain(..)) {
+            self.domains.insert(port, application_addr);
+        } else if self.domains.contains_key(&port) {
+            self.direct.insert(application_addr);
+        }
+    }
+
+    fn as_seen_by_application(&self, source: &Address) -> Option<SocketAddr> {
+        let source = match source {
+            Address::SocketV4(addr) => SocketAddr::V4(*addr),
+            Address::SocketV6(addr) => SocketAddr::V6(*addr),
+            Address::Domain(..) => return None,
+        };
+        match self.domains.get(&source.port()) {
+            Some(domain) if !self.direct.contains(&source) => Some(*domain),
+            _ => Some(source),
         }
     }
 }
@@ -485,7 +561,7 @@ impl Tun {
                         continue;
                     }
 
-                    if let Err(err) = self.handle_udp_data_packet(packet, &active_sessions, writer.clone()).await {
+                    if let Err(err) = self.handle_udp_data_packet(packet, &active_sessions, &writer).await {
                         error!(
                             src_addr = %src_addr,
                             dst_addr = %dst_addr,
@@ -523,8 +599,8 @@ impl Tun {
     async fn handle_udp_data_packet(
         &self,
         packet: UdpPacket,
-        active_sessions: &Arc<DashMap<SocketAddr, mpsc::Sender<(Bytes, Address)>>>,
-        writer: SplitWrite,
+        active_sessions: &Arc<DashMap<SocketAddr, mpsc::Sender<OutgoingPacket>>>,
+        writer: &SplitWrite,
     ) -> io::Result<()> {
         let local_addr = packet.src_addr;
         let fake_remote_addr = packet.dst_addr;
@@ -553,34 +629,37 @@ impl Tun {
             )));
         }
 
-        match active_sessions.entry(local_addr) {
-            Entry::Occupied(entry) => {
-                if entry.get().send((packet_data, target_addr)).await.is_err() {
-                    entry.remove();
-                }
-            }
-            Entry::Vacant(entry) => {
-                let (sender, receiver) = mpsc::channel(self.config.udp_session_channel_capacity);
-                if sender
-                    .send((packet_data, target_addr.clone()))
-                    .await
-                    .is_err()
-                {
+        let mut packet = OutgoingPacket {
+            data: packet_data,
+            target: target_addr,
+            application_addr: fake_remote_addr,
+        };
+
+        // Never wait for a flow here, as all others and DNS would wait as well.
+        if let Some(flow) = active_sessions.get(&local_addr) {
+            match flow.try_send(packet) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    debug!(src_addr = %local_addr, "udp flow is congested, dropping packet");
                     return Ok(());
                 }
-
-                entry.insert(sender);
-
-                #[cfg(feature = "datagram")]
-                self.spawn_relay(self.clone().relay_udp_flow(
-                    receiver,
-                    writer,
-                    active_sessions.clone(),
-                    local_addr,
-                    fake_remote_addr,
-                ));
+                Err(mpsc::error::TrySendError::Closed(returned)) => packet = returned,
             }
         }
+
+        let (sender, receiver) = mpsc::channel(self.config.udp_session_channel_capacity);
+        // Can't fail, the channel is new.
+        let _ = sender.try_send(packet);
+        active_sessions.insert(local_addr, sender);
+
+        #[cfg(feature = "datagram")]
+        self.spawn_relay(self.clone().relay_udp_flow(
+            receiver,
+            writer.clone(),
+            active_sessions.clone(),
+            local_addr,
+            fake_remote_addr,
+        ));
 
         Ok(())
     }
@@ -588,9 +667,9 @@ impl Tun {
     #[cfg(feature = "datagram")]
     async fn relay_udp_flow(
         self,
-        mut receiver: mpsc::Receiver<(Bytes, Address)>,
+        mut receiver: mpsc::Receiver<OutgoingPacket>,
         mut writer: SplitWrite,
-        active_sessions: Arc<DashMap<SocketAddr, mpsc::Sender<(Bytes, Address)>>>,
+        active_sessions: Arc<DashMap<SocketAddr, mpsc::Sender<OutgoingPacket>>>,
         local_addr: SocketAddr,
         fake_remote_addr: SocketAddr,
     ) {
@@ -602,15 +681,17 @@ impl Tun {
         let mut total_send_bytes = 0u64;
         let mut total_recv_bytes = 0u64;
         let mut target_addr: Option<Address> = None;
+        let mut sources = ReplySources::default();
 
         loop {
             tokio::select! {
-                Some((packet_data, addr)) = receiver.recv() => {
+                Some(OutgoingPacket { data, target: addr, application_addr }) = receiver.recv() => {
                     if target_addr.is_none() {
                         target_addr = Some(addr.clone());
                     }
-                    total_send_bytes += packet_data.len() as u64;
-                    if let Err(err) = udp_session.send_to(packet_data, addr.clone()).await {
+                    sources.sent_to(&addr, application_addr);
+                    total_send_bytes += data.len() as u64;
+                    if let Err(err) = udp_session.send_to(data, addr.clone()).await {
                         error!(
                             local_addr = %local_addr,
                             target = %addr,
@@ -621,11 +702,22 @@ impl Tun {
                     idle_timeout.as_mut().reset(tokio::time::Instant::now() + self.config.udp_idle_timeout);
                 }
 
-                Some((packet_data, _source_addr)) = udp_session.recv_from() => {
+                Some((packet_data, source_addr)) = udp_session.recv_from() => {
+                    let Some(source_addr) = sources.as_seen_by_application(&source_addr) else {
+                        continue;
+                    };
+                    if source_addr.is_ipv4() != local_addr.is_ipv4() {
+                        debug!(
+                            local_addr = %local_addr,
+                            source_addr = %source_addr,
+                            "dropping udp packet from the other address family"
+                        );
+                        continue;
+                    }
                     total_recv_bytes += packet_data.len() as u64;
                     let response_packet = UdpPacket {
                         data: Packet::new(packet_data),
-                        src_addr: fake_remote_addr,
+                        src_addr: source_addr,
                         dst_addr: local_addr,
                     };
 
@@ -710,5 +802,89 @@ impl Tun {
             Address::SocketV6(sock) => Self::is_private_or_reserved(&IpAddr::V6(*sock.ip())),
             Address::Domain(_, _) => false, // Domain names are resolved later, skip check here
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use hickory_proto::op::{Message, Query, ResponseCode};
+    use hickory_proto::rr::{Name, RData, RecordType};
+
+    async fn ask(dns: &FakeDns, name: &str, record: RecordType) -> Message {
+        let mut query = Message::query();
+        query.add_query(Query::query(Name::from_ascii(name).unwrap(), record));
+        let answer = dns.handle_dns_query(&query.to_vec().unwrap()).await;
+        answer.unwrap_or_else(|| panic!("no answer for {name}"))
+    }
+
+    #[tokio::test]
+    async fn dns_has_only_ipv4_addresses_and_says_so() {
+        let dns = FakeDns::new("198.18.0.0/16".parse().unwrap());
+
+        let answer = ask(&dns, "example.com.", RecordType::A).await;
+        assert_eq!(answer.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(answer.answers.len(), 1);
+
+        // An error would make some resolvers give up on the domain.
+        for record in [RecordType::AAAA, RecordType::HTTPS] {
+            let answer = ask(&dns, "example.com.", record).await;
+            assert_eq!(answer.metadata.response_code, ResponseCode::NoError);
+            assert!(answer.metadata.recursion_available);
+            assert!(answer.answers.is_empty());
+        }
+
+        // There may well be such records.
+        let answer = ask(&dns, "example.com.", RecordType::MX).await;
+        assert_eq!(answer.metadata.response_code, ResponseCode::Refused);
+    }
+
+    #[tokio::test]
+    async fn dns_reuses_the_addresses_of_old_domains() {
+        let dns = FakeDns::new("198.18.0.0/26".parse().unwrap());
+        for i in 0..500 {
+            let name = format!("host{i}.example.");
+            let answer = ask(&dns, &name, RecordType::A).await;
+            let RData::A(ip) = &answer.answers[0].data else {
+                panic!("not an IPv4 address");
+            };
+            let domain = dns.get_domain_by_ip(&IpAddr::V4(ip.0)).await;
+            assert_eq!(domain.map(|name| name.to_utf8()), Some(name));
+        }
+    }
+
+    #[cfg(feature = "datagram")]
+    #[test]
+    fn udp_answers_come_from_where_the_application_sent_to() {
+        let addr = |value: &str| value.parse::<SocketAddr>().unwrap();
+        let domain = |name: &str, port: u16| Address::from((name.to_string(), port));
+        let mut sources = ReplySources::default();
+        let seen = |sources: &ReplySources, source: &str| {
+            sources.as_seen_by_application(&Address::from(addr(source)))
+        };
+
+        // Two servers by address. Peers may answer without having been asked.
+        sources.sent_to(&Address::from(addr("1.1.1.1:3478")), addr("1.1.1.1:3478"));
+        sources.sent_to(&Address::from(addr("1.0.0.1:3478")), addr("1.0.0.1:3478"));
+        for source in ["1.1.1.1:3478", "1.0.0.1:3478", "9.9.9.9:5000"] {
+            assert_eq!(seen(&sources, source), Some(addr(source)));
+        }
+
+        // The application only knows the made up address of a domain.
+        sources.sent_to(&domain("stun.example", 19302), addr("198.18.0.5:19302"));
+        assert_eq!(
+            seen(&sources, "8.8.8.8:19302"),
+            Some(addr("198.18.0.5:19302"))
+        );
+        assert_eq!(
+            seen(&sources, "1.1.1.1:3478"),
+            Some(addr("1.1.1.1:3478")),
+            "the domain has another port"
+        );
+
+        // An address in use directly keeps its name, also with the same port.
+        sources.sent_to(&Address::from(addr("7.7.7.7:19302")), addr("7.7.7.7:19302"));
+        assert_eq!(seen(&sources, "7.7.7.7:19302"), Some(addr("7.7.7.7:19302")));
     }
 }

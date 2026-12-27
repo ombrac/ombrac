@@ -7,7 +7,6 @@
 //! at some other worker. The connection ID tells which one owns them.
 
 use std::fmt;
-use std::hash::{BuildHasher, RandomState};
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -15,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use aws_lc_rs::aead::quic::{AES_128, HeaderProtectionKey};
 use ombrac_quic::proto::InvalidCid;
 use ombrac_quic::udp::{RecvMeta, Transmit};
 use ombrac_quic::{AsyncUdpSocket, ConnectionId, ConnectionIdGenerator, UdpPoller};
@@ -35,14 +35,28 @@ const LONG_HEADER: u8 = 0x80;
 /// It looks random to anyone without the key, since an ID must not tell which
 /// connections belong together.
 #[derive(Clone)]
-struct CidKey {
-    key: RandomState,
+pub(super) struct CidKey {
+    // Made for this: it turns a few random bytes into others.
+    key: Arc<HeaderProtectionKey>,
     workers: u8,
 }
 
 impl CidKey {
+    /// The key should outlive a restart. Then the server recognizes packets of
+    /// connections that it has lost, and tells their clients.
+    pub(super) fn new(key: &[u8; 16], workers: u8) -> Self {
+        let key = HeaderProtectionKey::new(&AES_128, key).expect("the length of the key fits");
+        Self {
+            key: Arc::new(key),
+            workers,
+        }
+    }
+
     fn mask(&self, rest: &[u8]) -> u8 {
-        self.key.hash_one(rest) as u8
+        let mut sample = [0; 16];
+        sample[..rest.len()].copy_from_slice(rest);
+        let mask = self.key.new_mask(&sample);
+        mask.expect("the length of the sample fits")[0]
     }
 
     fn create(&self, worker: u8) -> [u8; CID_LEN] {
@@ -70,6 +84,12 @@ impl CidKey {
 pub(super) struct CidGenerator {
     key: CidKey,
     worker: u8,
+}
+
+impl CidGenerator {
+    pub(super) fn new(key: CidKey, worker: u8) -> Self {
+        Self { key, worker }
+    }
 }
 
 impl ConnectionIdGenerator for CidGenerator {
@@ -105,12 +125,9 @@ pub(super) struct Route {
 }
 
 impl Route {
-    /// Routes between this many workers, one for each.
-    pub(super) fn between(workers: u8) -> Vec<Self> {
-        let key = CidKey {
-            key: RandomState::new(),
-            workers,
-        };
+    /// Routes between the workers of this key, one for each.
+    pub(super) fn between(key: &CidKey) -> Vec<Self> {
+        let workers = key.workers;
         let (senders, receivers): (Vec<_>, Vec<_>) =
             (0..workers).map(|_| mpsc::channel(QUEUE)).unzip();
         let others: Arc<[_]> = senders.into();
@@ -126,10 +143,7 @@ impl Route {
     }
 
     pub(super) fn cid_generator(&self) -> CidGenerator {
-        CidGenerator {
-            key: self.key.clone(),
-            worker: self.worker,
-        }
+        CidGenerator::new(self.key.clone(), self.worker)
     }
 
     /// Passes packets of other workers on. Returns whether this was one.
@@ -222,6 +236,10 @@ impl AsyncUdpSocket for RoutedSocket {
 mod tests {
     use super::*;
 
+    fn routes(workers: u8) -> Vec<Route> {
+        Route::between(&CidKey::new(&[7; 16], workers))
+    }
+
     fn short_header(cid: &[u8]) -> Vec<u8> {
         let mut packet = vec![0x40];
         packet.extend_from_slice(cid);
@@ -231,7 +249,7 @@ mod tests {
 
     #[test]
     fn a_connection_id_names_its_worker() {
-        for route in Route::between(200) {
+        for route in routes(200) {
             let mut generator = route.cid_generator();
             for _ in 0..50 {
                 let cid = generator.generate_cid();
@@ -242,8 +260,20 @@ mod tests {
     }
 
     #[test]
+    fn a_restarted_server_knows_its_connection_ids() {
+        let cid = routes(4)[2].cid_generator().generate_cid();
+        assert_eq!(routes(4)[0].key.owner(&short_header(&cid)), Some(2));
+
+        let other_server = Route::between(&CidKey::new(&[8; 16], 4));
+        let known = (0..100)
+            .map(|_| routes(4)[2].cid_generator().generate_cid())
+            .filter(|cid| other_server[2].cid_generator().validate(cid).is_ok());
+        assert!(known.count() < 10);
+    }
+
+    #[test]
     fn handshakes_and_garbage_stay_where_they_arrive() {
-        let routes = Route::between(4);
+        let routes = routes(4);
         let mut cid = routes[1].cid_generator();
         let mut packet = short_header(&cid.generate_cid());
         packet[0] |= LONG_HEADER;
@@ -254,7 +284,7 @@ mod tests {
 
     #[test]
     fn packets_reach_the_worker_that_owns_them() {
-        let routes = Route::between(3);
+        let routes = routes(3);
         let packet = short_header(&routes[2].cid_generator().generate_cid());
         let meta = RecvMeta {
             len: packet.len(),

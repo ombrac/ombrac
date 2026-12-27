@@ -16,11 +16,11 @@ use ombrac_transport::{Connection, Initiator};
 use super::ClientConnection;
 
 // --- Datagram Configuration ---
-/// Initial delay for datagram retry [default: 1 second]
-const DATAGRAM_INITIAL_DELAY: Duration = Duration::from_secs(1);
-
-/// Maximum delay for datagram retry [default: 60 seconds]
-const DATAGRAM_MAX_DELAY: Duration = Duration::from_secs(60);
+/// Delay after a failure to read datagrams [default: 1 second]
+///
+/// Attempts to reconnect have a backoff of their own. No answers arrive during
+/// this delay, even if the connection is back.
+const DATAGRAM_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Packets queued for a UDP session before further ones are dropped [default: 1024]
 const UDP_SESSION_CHANNEL_BUFFER_SIZE: usize = 1024;
@@ -59,7 +59,6 @@ impl UdpDispatcher {
         C: Connection,
     {
         let mut reassembler = UdpReassembler::default();
-        let mut current_delay = DATAGRAM_INITIAL_DELAY;
 
         loop {
             tokio::select! {
@@ -71,21 +70,16 @@ impl UdpDispatcher {
                 result = read_datagram(connection.as_ref(), &mut reassembler) => {
                     match result {
                         Ok((session_id, address, data)) => {
-                            if current_delay != DATAGRAM_INITIAL_DELAY {
-                                current_delay = DATAGRAM_INITIAL_DELAY;
-                            }
-
                             dispatcher.dispatch(session_id, data, address).await;
                         }
                         Err(e) => {
                             warn!(
                                 error = %e,
                                 error_kind = ?e.kind(),
-                                retry_delay_ms = current_delay.as_millis(),
+                                retry_delay_ms = DATAGRAM_RETRY_DELAY.as_millis(),
                                 "failed to read datagram, retrying"
                             );
-                            tokio::time::sleep(current_delay).await;
-                            current_delay = (current_delay * 2).min(DATAGRAM_MAX_DELAY);
+                            tokio::time::sleep(DATAGRAM_RETRY_DELAY).await;
                         }
                     }
                 }

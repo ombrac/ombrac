@@ -38,6 +38,7 @@ pub struct ClientConnectionProcessor<C: Connection> {
     transport_connection: Arc<C>,
     shutdown_token: CancellationToken,
     metrics: Metrics,
+    config: Arc<ConnectionConfig>,
 }
 
 impl<C: Connection> ClientConnectionProcessor<C> {
@@ -74,6 +75,7 @@ impl<C: Connection> ClientConnectionProcessor<C> {
             transport_connection,
             shutdown_token: CancellationToken::new(),
             metrics: metrics.clone(),
+            config,
         };
 
         processor.run_tunnel_loops().await;
@@ -110,18 +112,26 @@ impl<C: Connection> ClientConnectionProcessor<C> {
                 })?;
         let mut control_frame = Framed::new(&mut control_stream, codec::length_codec());
 
-        // Read and parse hello message
-        let hello = Self::read_hello_message(&mut control_frame, hello_deadline).await?;
+        let result = async {
+            // Read and parse hello message
+            let hello = Self::read_hello_message(&mut control_frame, hello_deadline).await?;
 
-        #[cfg(feature = "tracing")]
-        Self::trace_auth(&hello);
+            #[cfg(feature = "tracing")]
+            Self::trace_auth(&hello);
 
-        // Verify authentication
-        let auth_context =
+            // Verify authentication
             Self::verify_authentication(&hello, authenticator, auth_timeout, &mut control_frame)
-                .await?;
+                .await
+        }
+        .await;
 
-        Ok((auth_context, connection))
+        match result {
+            Ok(auth_context) => Ok((auth_context, connection)),
+            Err(e) => {
+                Self::disconnect_with_random_delay(&mut control_stream).await;
+                Err(e)
+            }
+        }
     }
 
     /// Reads and parses the hello message from the client.
@@ -156,15 +166,10 @@ impl<C: Connection> ClientConnectionProcessor<C> {
         // Extract hello message
         match message {
             codec::ClientMessage::Hello(hello) => Ok(hello),
-            _ => {
-                // Invalid message type - disconnect with random delay
-                let stream = control_frame.get_mut();
-                Self::disconnect_with_random_delay(*stream).await;
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "authentication failed: invalid message type (expected Hello)",
-                ))
-            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "authentication failed: invalid message type (expected Hello)",
+            )),
         }
     }
 
@@ -180,7 +185,6 @@ impl<C: Connection> ClientConnectionProcessor<C> {
     {
         // Check protocol version
         if hello.version != protocol::PROTOCOL_VERSION {
-            Self::handle_auth_failure(control_frame).await;
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "incompatible version",
@@ -220,22 +224,11 @@ impl<C: Connection> ClientConnectionProcessor<C> {
         Ok(())
     }
 
-    /// Handles authentication failure by disconnecting with random delay.
-    async fn handle_auth_failure(
-        control_frame: &mut Framed<&mut <C as Connection>::Stream, codec::LengthDelimitedCodec>,
-    ) where
-        C: Connection,
-    {
-        // Get the underlying stream for disconnection
-        let stream = control_frame.get_mut();
-        Self::disconnect_with_random_delay(*stream).await;
-    }
-
     /// Disconnects the stream with a random delay to prevent timing attacks.
     ///
     /// This function introduces a random delay (100-500ms) before closing the stream,
     /// making it harder for attackers to distinguish between different failure modes
-    /// based on response timing.
+    /// based on response timing. Every failure goes through here for that reason.
     async fn disconnect_with_random_delay(stream: &mut C::Stream) {
         use rand::RngExt;
 
@@ -278,7 +271,12 @@ impl<C: Connection> ClientConnectionProcessor<C> {
 
         let connection = Arc::clone(&self.transport_connection);
         let shutdown = self.shutdown_token.child_token();
-        let tunnel = StreamTunnel::new(connection, shutdown, self.metrics.clone());
+        let tunnel = StreamTunnel::new(
+            connection,
+            shutdown,
+            self.metrics.clone(),
+            self.config.max_concurrent_streams(),
+        );
 
         #[cfg(not(feature = "tracing"))]
         let handle = tokio::spawn(tunnel.accept_loop());
@@ -294,7 +292,12 @@ impl<C: Connection> ClientConnectionProcessor<C> {
 
         let connection = Arc::clone(&self.transport_connection);
         let shutdown = self.shutdown_token.child_token();
-        let tunnel = DatagramTunnel::new(connection, shutdown, self.metrics.clone());
+        let tunnel = DatagramTunnel::new(
+            connection,
+            shutdown,
+            self.metrics.clone(),
+            self.config.max_concurrent_datagrams(),
+        );
 
         #[cfg(not(feature = "tracing"))]
         let handle = tokio::spawn(tunnel.accept_loop());
@@ -614,7 +617,8 @@ impl<T: Send + Sync> Authenticator<T> for ombrac::protocol::Secret {
     type AuthContext = ();
 
     async fn verify(&self, hello: &protocol::ClientHello) -> Result<(), ConnectionAuthError> {
-        if &hello.secret == self {
+        // Takes the same time wherever the first difference is.
+        if blake3::Hash::from(hello.secret) == blake3::Hash::from(*self) {
             Ok(())
         } else {
             Err(ConnectionAuthError::InvalidSecret)

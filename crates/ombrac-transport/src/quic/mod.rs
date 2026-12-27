@@ -15,13 +15,16 @@ use std::{fs, io};
 use ombrac_macros::info;
 use ombrac_quic::{IdleTimeout, VarInt};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 type Result<T> = std::result::Result<T, error::Error>;
 
 pub use ombrac_quic::Connection;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+/// Written in lower case. Configuration files are read like the command line,
+/// where the case does not matter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", try_from = "String")]
 pub enum Congestion {
     Bbr,
     Cubic,
@@ -38,6 +41,57 @@ impl FromStr for Congestion {
             _ => Err(Self::Err::InvalidCongestion),
         }
     }
+}
+
+impl TryFrom<String> for Congestion {
+    type Error = error::Error;
+    fn try_from(value: String) -> Result<Self> {
+        value.parse()
+    }
+}
+
+/// Reads ALPN protocols from a configuration file.
+///
+/// Takes a name such as `"h3"`, several names separated by commas like the
+/// command line, or a list. The items of a list are names or lists of bytes.
+pub fn deserialize_alpn_protocols<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<Vec<u8>>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Protocol {
+        Name(String),
+        Bytes(Vec<u8>),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(
+        untagged,
+        expecting = "expected a protocol name such as \"h3\" or a list of names"
+    )]
+    enum Protocols {
+        Names(String),
+        List(Vec<Protocol>),
+    }
+
+    Ok(
+        Option::<Protocols>::deserialize(deserializer)?.map(|protocols| match protocols {
+            Protocols::Names(names) => names
+                .split(',')
+                .map(|name| name.trim().as_bytes().to_vec())
+                .collect(),
+            Protocols::List(list) => list
+                .into_iter()
+                .map(|protocol| match protocol {
+                    Protocol::Name(name) => name.into_bytes(),
+                    Protocol::Bytes(bytes) => bytes,
+                })
+                .collect(),
+        }),
+    )
 }
 
 #[derive(Debug, Default)]
@@ -216,7 +270,10 @@ impl From<ConnectionError> for io::Error {
                         io::ErrorKind::ConnectionReset
                     }
                     TimedOut => io::ErrorKind::TimedOut,
-                    _ => io::ErrorKind::Other,
+                    // The connection is gone as well, and a new one may work.
+                    VersionMismatch | TransportError(_) | CidsExhausted => {
+                        io::ErrorKind::ConnectionAborted
+                    }
                 };
                 io::Error::new(kind, error)
             }

@@ -1,4 +1,5 @@
 use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use ombrac_transport::quic::Connection as QuicConnection;
 use ombrac_transport::quic::TransportConfig as QuicTransportConfig;
 use ombrac_transport::quic::client::Client as QuicClient;
 use ombrac_transport::quic::client::Config as QuicConfig;
+use ombrac_transport::quic::client::Resolver;
 use ombrac_transport::quic::error::Error as QuicError;
 use ombrac_transport::worker::Worker;
 
@@ -397,11 +399,9 @@ impl OmbracClient {
         };
 
         let mut tun_config = TunConfig::default();
-        if let Some(value) = &config.fake_dns {
-            tun_config.fakedns_cidr = value.parse().map_err(|e| {
-                Error::Config(format!("failed to parse fake_dns cidr '{value}': {e}"))
-            })?;
-        };
+        if let Some(pool) = fake_dns_pool(config)? {
+            tun_config.fakedns_cidr = pool;
+        }
         // A device passed in as `tun_fd` was set up by someone else, and
         // `tun_mtu` is documented to be ignored for it.
         if config.tun_fd.is_none() {
@@ -422,24 +422,92 @@ impl OmbracClient {
     }
 }
 
+/// The host in `host:port`. An IPv6 address comes without its brackets, as
+/// certificates are checked against the address itself.
+fn host_of(server: &str) -> Option<&str> {
+    let (host, _port) = server.rsplit_once(':')?;
+    Some(
+        host.strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host),
+    )
+}
+
+/// The addresses that the TUN endpoint makes up for domains, if they are configured.
+#[cfg(feature = "endpoint-tun")]
+fn fake_dns_pool(config: &crate::config::TunConfig) -> Result<Option<ipnet::Ipv4Net>> {
+    let Some(value) = &config.fake_dns else {
+        return Ok(None);
+    };
+    match value.parse() {
+        Ok(pool) => Ok(Some(pool)),
+        Err(e) => Err(Error::Config(format!(
+            "failed to parse fake_dns cidr '{value}': {e}"
+        ))),
+    }
+}
+
+/// Looks up the server, and orders its addresses by how well they fit to the
+/// address that the client binds to.
+async fn lookup_server(server: &str, bind: Option<SocketAddr>) -> io::Result<Vec<SocketAddr>> {
+    let mut addrs: Vec<_> = tokio::net::lookup_host(server).await?.collect();
+    if let Some(bind) = bind {
+        if bind.ip().is_unspecified() {
+            addrs.sort_by_key(|addr| addr.is_ipv4() != bind.is_ipv4());
+        } else {
+            addrs.retain(|addr| addr.is_ipv4() == bind.is_ipv4());
+        }
+    }
+    Ok(addrs)
+}
+
+/// Looks up the server again whenever the connection was lost.
+fn server_resolver(config: &ServiceConfig) -> Resolver {
+    let server = config.server.clone();
+    let bind = config.transport.bind;
+    // If the system sends its DNS queries through our own TUN device, the answer is
+    // an address that only means something there. Then the last one is used again.
+    #[cfg(feature = "endpoint-tun")]
+    let fake = match &config.endpoint.tun {
+        Some(tun) => fake_dns_pool(tun)
+            .ok()
+            .flatten()
+            .or_else(|| Some(crate::endpoint::tun::TunConfig::default().fakedns_cidr)),
+        None => None,
+    };
+
+    Resolver::new(move || {
+        let server = server.clone();
+        async move {
+            #[allow(unused_mut)]
+            let mut addrs = lookup_server(&server, bind).await?;
+            #[cfg(feature = "endpoint-tun")]
+            if let Some(fake) = fake {
+                let fake = ipnet::IpNet::from(fake);
+                addrs.retain(|addr| !fake.contains(&addr.ip()));
+            }
+            Ok(addrs)
+        }
+    })
+}
+
 async fn quic_client_from_config(config: &ServiceConfig) -> io::Result<QuicClient> {
     let server = &config.server;
     let transport_cfg = &config.transport;
 
     let server_name = match &transport_cfg.server_name {
         Some(value) => value.clone(),
-        None => {
-            let pos = server.rfind(':').ok_or_else(|| {
+        None => host_of(server)
+            .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("invalid server address: {}", server),
                 )
-            })?;
-            server[..pos].to_string()
-        }
+            })?
+            .to_string(),
     };
 
-    let addrs: Vec<_> = tokio::net::lookup_host(server).await?.collect();
+    let addrs = lookup_server(server, transport_cfg.bind).await?;
     let server_addr = addrs.into_iter().next().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -448,6 +516,12 @@ async fn quic_client_from_config(config: &ServiceConfig) -> io::Result<QuicClien
     })?;
 
     let mut quic_config = QuicConfig::new(server_addr, server_name);
+    if let Some(addr) = transport_cfg.bind {
+        quic_config.bind_addr = addr;
+    }
+    if server.parse::<SocketAddr>().is_err() {
+        quic_config.resolver = Some(server_resolver(config));
+    }
 
     quic_config.enable_zero_rtt = transport_cfg.zero_rtt.unwrap_or(false);
     if let Some(protocols) = &transport_cfg.alpn_protocols {
@@ -517,4 +591,17 @@ async fn quic_client_from_config(config: &ServiceConfig) -> io::Result<QuicClien
     quic_config.transport_config(transport_config);
 
     Ok(QuicClient::new(quic_config)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_of_a_server_address() {
+        assert_eq!(host_of("example.com:443"), Some("example.com"));
+        assert_eq!(host_of("192.0.2.1:443"), Some("192.0.2.1"));
+        assert_eq!(host_of("[2001:db8::1]:443"), Some("2001:db8::1"));
+        assert_eq!(host_of("example.com"), None);
+    }
 }

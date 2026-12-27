@@ -106,7 +106,7 @@ Changes here affect throughput easily. Compare before and after with `benches/tu
 ### `crates/ombrac-client`
 
 Client library and binary. Key modules:
-- `connection/` — `ClientConnection` handles authentication handshake (sends `ClientHello`, waits for `ServerAuthResponse`), automatic reconnection with exponential backoff (1s–60s), and per-stream `ClientConnect` negotiation. `open_early()` returns before the server has answered, `open_bidirectional()` after
+- `connection/` — `ClientConnection` handles authentication handshake (sends `ClientHello`, waits for `ServerAuthResponse`), automatic reconnection with exponential backoff (1s–10s), and per-stream `ClientConnect` negotiation. `open_early()` returns before the server has answered, `open_bidirectional()` after
 - `client.rs` — `Client<T, C>` wraps `ClientConnection` and optionally a `UdpDispatcher` for datagram mode
 - `endpoint/` — SOCKS5, HTTP/HTTPS proxy, and TUN device endpoints that feed into `Client`
 - `service.rs` — `OmbracClient` high-level API that wires config → QUIC transport → `Client` → endpoints

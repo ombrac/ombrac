@@ -1,7 +1,10 @@
+use std::fmt;
+use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ombrac_macros::{debug, info, warn};
@@ -9,11 +12,36 @@ use ombrac_macros::{debug, info, warn};
 use super::Result;
 use crate::quic::TransportConfig;
 
+type Lookup = Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>>;
+
+/// Looks up the addresses of the server.
+#[derive(Clone)]
+pub struct Resolver(Arc<dyn Fn() -> Lookup + Send + Sync>);
+
+impl Resolver {
+    pub fn new<F, Fut>(lookup: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'static,
+    {
+        Self(Arc::new(move || Box::pin(lookup())))
+    }
+}
+
+impl fmt::Debug for Resolver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Resolver")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind_addr: SocketAddr,
     pub server_name: String,
     pub server_addr: SocketAddr,
+    /// Looks up the server again before it is connected to once more, as its
+    /// address may have changed. `server_addr` is only used at first then.
+    pub resolver: Option<Resolver>,
 
     pub enable_zero_rtt: bool,
     pub alpn_protocols: Vec<Vec<u8>>,
@@ -26,15 +54,11 @@ pub struct Config {
 
 impl Config {
     pub fn new(server_addr: SocketAddr, server_name: String) -> Self {
-        let default_bind_addr = match server_addr {
-            SocketAddr::V4(_) => SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 0),
-            SocketAddr::V6(_) => SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0),
-        };
-
         Self {
             server_name,
             server_addr,
-            bind_addr: default_bind_addr,
+            resolver: None,
+            bind_addr: any_addr_for(server_addr),
             root_ca_path: None,
             client_cert_key_paths: None,
             skip_server_verification: false,
@@ -131,9 +155,46 @@ fn crypto_provider() -> rustls::crypto::CryptoProvider {
 const CLOSE_REASON: &[u8] = b"Client shutting down";
 const CLOSE_LIMIT: Duration = Duration::from_millis(500);
 
+/// How long to wait for DNS before the last known address is tried again.
+const LOOKUP_LIMIT: Duration = Duration::from_secs(3);
+
 pub struct Client {
     config: Config,
     endpoint: ombrac_quic::Endpoint,
+    target: Mutex<Target>,
+}
+
+/// Where the server was seen last.
+#[derive(Debug, Clone, Copy)]
+struct Target {
+    addr: SocketAddr,
+    /// Whether somebody has tried this address, or may still be trying it.
+    tried: bool,
+    /// Whether the last attempt has reached the server there.
+    reached: bool,
+}
+
+impl Target {
+    /// Picks one of the addresses that the server has now.
+    ///
+    /// Stays with the one that has worked, even if DNS lists others first, as
+    /// there may be routes or firewall rules for it. Goes on to the next one if
+    /// it did not work.
+    fn choose(&self, addrs: &[SocketAddr]) -> SocketAddr {
+        match addrs.iter().position(|addr| *addr == self.addr) {
+            Some(_) if self.reached => self.addr,
+            Some(index) => addrs[(index + 1) % addrs.len()],
+            None => addrs.first().copied().unwrap_or(self.addr),
+        }
+    }
+}
+
+/// The address to bind to when any will do.
+fn any_addr_for(server_addr: SocketAddr) -> SocketAddr {
+    match server_addr {
+        SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
+        SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
+    }
 }
 
 fn bind(addr: SocketAddr) -> io::Result<UdpSocket> {
@@ -158,7 +219,16 @@ impl Client {
         )?;
         endpoint.set_default_client_config(client_config);
 
-        Ok(Self { config, endpoint })
+        let target = Mutex::new(Target {
+            addr: config.server_addr,
+            tried: false,
+            reached: false,
+        });
+        Ok(Self {
+            config,
+            endpoint,
+            target,
+        })
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr> {
@@ -170,10 +240,59 @@ impl Client {
         Ok(())
     }
 
+    fn target(&self) -> std::sync::MutexGuard<'_, Target> {
+        self.target.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The address of the server to try next.
+    async fn next_server_addr(&self) -> SocketAddr {
+        let target = *self.target();
+        let addr = match &self.config.resolver {
+            Some(resolver) if target.tried => {
+                let addrs = match tokio::time::timeout(LOOKUP_LIMIT, resolver.0()).await {
+                    Ok(Ok(addrs)) => addrs,
+                    Ok(Err(_err)) => {
+                        warn!("failed to look up the server, using its last address: {_err}");
+                        Vec::new()
+                    }
+                    Err(_) => {
+                        warn!("looking up the server takes too long, using its last address");
+                        Vec::new()
+                    }
+                };
+                target.choose(&addrs)
+            }
+            _ => target.addr,
+        };
+        // Until it has worked. The caller may give up at any time.
+        *self.target() = Target {
+            addr,
+            tried: true,
+            reached: false,
+        };
+        addr
+    }
+
+    /// Changes to a socket that can reach the address, unless the user wants a
+    /// particular one.
+    fn match_address_family(&self, server_addr: SocketAddr) -> Result<()> {
+        let is_other = |addr: SocketAddr| addr.is_ipv4() != server_addr.is_ipv4();
+        if is_other(self.endpoint.local_addr()?) && self.config.bind_addr.ip().is_unspecified() {
+            let mut bind_addr = self.config.bind_addr;
+            if is_other(bind_addr) {
+                bind_addr.set_ip(any_addr_for(server_addr).ip());
+            }
+            self.endpoint.rebind(bind(bind_addr)?)?;
+        }
+        Ok(())
+    }
+
     pub async fn connect(&self) -> Result<ombrac_quic::Connection> {
+        let server_addr = self.next_server_addr().await;
+        self.match_address_family(server_addr)?;
         let connecting = self
             .endpoint
-            .connect(self.config.server_addr, &self.config.server_name)?;
+            .connect(server_addr, &self.config.server_name)?;
 
         let (connection, _is_zero_rtt_accepted) = if self.config.enable_zero_rtt {
             match connecting.into_0rtt() {
@@ -196,10 +315,11 @@ impl Client {
 
         info!(
             server = %self.config.server_name,
-            addr = %self.config.server_addr,
+            addr = %server_addr,
             zero_rtt = if _is_zero_rtt_accepted { Some(true) } else { None },
             "connection established"
         );
+        self.target().reached = true;
 
         Ok(connection)
     }
@@ -224,6 +344,32 @@ impl crate::Initiator for Client {
         self.endpoint.close(0u32.into(), CLOSE_REASON);
         // An answer may never come, for example without a network.
         let _ = tokio::time::timeout(CLOSE_LIMIT, self.endpoint.wait_idle()).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stays_with_an_address_that_works() {
+        let addr = |host: u8| SocketAddr::from(([192, 0, 2, host], 443));
+        let working = Target {
+            addr: addr(2),
+            tried: true,
+            reached: true,
+        };
+        assert_eq!(working.choose(&[addr(1), addr(2), addr(3)]), addr(2));
+        assert_eq!(working.choose(&[addr(1), addr(3)]), addr(1), "it moved");
+        assert_eq!(working.choose(&[]), addr(2), "DNS does not work");
+
+        let failing = Target {
+            reached: false,
+            ..working
+        };
+        assert_eq!(failing.choose(&[addr(1), addr(2), addr(3)]), addr(3));
+        assert_eq!(failing.choose(&[addr(1), addr(2)]), addr(1));
+        assert_eq!(failing.choose(&[addr(2)]), addr(2));
     }
 }
 

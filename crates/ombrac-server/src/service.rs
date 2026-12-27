@@ -111,6 +111,24 @@ impl OmbracServer {
         let quic_config = quic_config(&config)?;
         let secret = *blake3::hash(config.secret.as_bytes()).as_bytes();
         let connection_config = Arc::new(config.connection.clone());
+        for (field, limit) in [
+            ("max_connections", connection_config.max_connections()),
+            (
+                "max_concurrent_streams",
+                connection_config.max_concurrent_streams(),
+            ),
+            (
+                "max_concurrent_datagrams",
+                connection_config.max_concurrent_datagrams(),
+            ),
+        ] {
+            // Nothing would ever get through.
+            if limit == 0 {
+                return Err(Error::Config(format!(
+                    "'connection.{field}' must be greater than zero"
+                )));
+            }
+        }
 
         // Shared, so that limits and counters are those of the whole server.
         let connections = Arc::new(Semaphore::new(connection_config.max_connections()));

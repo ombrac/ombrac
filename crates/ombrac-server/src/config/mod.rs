@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
-use ombrac_transport::quic::{Congestion, DEFAULT_SEND_WINDOW, DEFAULT_STREAM_RECEIVE_WINDOW};
+use ombrac_transport::quic::{
+    Congestion, DEFAULT_SEND_WINDOW, DEFAULT_STREAM_RECEIVE_WINDOW, deserialize_alpn_protocols,
+};
 
 pub mod cli;
 pub mod json;
@@ -28,7 +30,11 @@ pub struct TransportConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zero_rtt: Option<bool>,
 
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_alpn_protocols",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub alpn_protocols: Option<Vec<Vec<u8>>>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -398,8 +404,12 @@ pub fn load() -> Result<ServiceConfig, Box<dyn std::error::Error>> {
 
     // Load JSON config if specified
     if let Some(config_path) = &cli_args.config {
-        let json_config = json::JsonConfig::from_file(config_path)?;
-        builder = builder.merge_json(json_config);
+        let content = json::read_file(config_path)?;
+        builder = builder.merge_json(json::JsonConfig::from_json_str(&content)?);
+        // Logging starts later, as its level is part of the configuration.
+        for field in json::unknown_fields(&content) {
+            eprintln!("warning: unknown field '{field}' in the configuration is ignored");
+        }
     }
 
     // Merge CLI overrides
@@ -658,6 +668,45 @@ mod tests {
         assert_eq!(cfg.listen.to_string(), "127.0.0.1:9999");
 
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn json_takes_the_same_spelling_as_the_command_line() {
+        let load = |transport: &str| {
+            load_from_json(&format!(
+                r#"{{ "secret": "k", "listen": "127.0.0.1:443", "transport": {transport} }}"#
+            ))
+            .map(|config| config.transport)
+        };
+
+        // The capitalized names were the only ones that JSON used to take.
+        for (name, expected) in [
+            ("bbr", Congestion::Bbr),
+            ("cubic", Congestion::Cubic),
+            ("newreno", Congestion::NewReno),
+            ("Bbr", Congestion::Bbr),
+            ("NewReno", Congestion::NewReno),
+        ] {
+            let transport = load(&format!(r#"{{ "congestion": "{name}" }}"#)).unwrap();
+            assert_eq!(transport.congestion, Some(expected));
+        }
+        assert!(load(r#"{ "congestion": "reno" }"#).is_err());
+
+        // Lists of bytes likewise.
+        let h3 = b"h3".to_vec();
+        let h2 = b"h2".to_vec();
+        for (value, expected) in [
+            (r#""h3""#, vec![h3.clone()]),
+            (r#""h3, h2""#, vec![h3.clone(), h2.clone()]),
+            (r#"["h3", "h2"]"#, vec![h3.clone(), h2.clone()]),
+            ("[[104, 51]]", vec![h3.clone()]),
+            ("null", vec![h3]),
+        ] {
+            let transport = load(&format!(r#"{{ "alpn_protocols": {value} }}"#)).unwrap();
+            assert_eq!(transport.alpn_protocols, Some(expected), "{value}");
+        }
+        let error = load(r#"{ "alpn_protocols": 3 }"#).unwrap_err().to_string();
+        assert!(error.contains("a protocol name"), "{error}");
     }
 
     #[test]

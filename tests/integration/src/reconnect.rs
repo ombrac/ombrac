@@ -1,0 +1,302 @@
+//! What a client does after it has lost the server.
+
+use std::io;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::runtime::Runtime;
+use tokio::sync::broadcast;
+use tokio::time::Instant;
+
+use ombrac::protocol::{self, Address, Secret, ServerAuthResponse};
+use ombrac_client::client::Client;
+use ombrac_client::connection::ClientConnection;
+use ombrac_server::connection::ConnectionAcceptor;
+use ombrac_transport::quic::client::{Client as QuicClient, Config as QuicClientCfg, Resolver};
+use ombrac_transport::quic::server::{Config as QuicServerCfg, Server as QuicServer};
+use ombrac_transport::{Acceptor, Connection, Initiator};
+use tests_support::mock_transport::{
+    MockAcceptor, MockConnection, MockInitiator, mock_transport_pair,
+};
+
+use crate::tls_modes::{PkiPaths, generate_pki};
+
+const SECRET: Secret = [7; 32];
+
+fn somewhere() -> Address {
+    Address::try_from("192.0.2.1:80").unwrap()
+}
+
+// --- With a server that can be switched off ---
+
+struct Switch {
+    up: AtomicBool,
+    connection: Mutex<Option<MockConnection>>,
+}
+
+impl Switch {
+    fn off(&self) {
+        self.up.store(false, Ordering::Relaxed);
+        self.connection.lock().unwrap().take();
+    }
+
+    fn on(&self) {
+        self.up.store(true, Ordering::Relaxed);
+    }
+}
+
+struct Unreliable {
+    inner: MockInitiator,
+    switch: Arc<Switch>,
+}
+
+impl Initiator for Unreliable {
+    type Connection = MockConnection;
+
+    async fn connect(&self) -> io::Result<MockConnection> {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if !self.switch.up.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "it is off"));
+        }
+        self.inner.connect().await
+    }
+
+    async fn rebind(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+}
+
+/// Accepts connections and any secret. Nothing answers to requests.
+async fn serve(acceptor: MockAcceptor, switch: Arc<Switch>) {
+    while let Ok(connection) = acceptor.accept().await {
+        let mut stream = connection.accept_bidirectional().await.unwrap();
+        let len = stream.read_u32().await.unwrap() as usize;
+        stream.read_exact(&mut vec![0; len]).await.unwrap();
+        let answer = protocol::encode(&ServerAuthResponse::Ok).unwrap();
+        stream.write_u32(answer.len() as u32).await.unwrap();
+        stream.write_all(&answer).await.unwrap();
+        *switch.connection.lock().unwrap() = Some(connection);
+    }
+}
+
+async fn connect() -> (
+    Arc<ClientConnection<Unreliable, MockConnection>>,
+    Arc<Switch>,
+) {
+    let (inner, acceptor) = mock_transport_pair();
+    let switch = Arc::new(Switch {
+        up: AtomicBool::new(true),
+        connection: Mutex::new(None),
+    });
+    tokio::spawn(serve(acceptor, switch.clone()));
+    let transport = Unreliable {
+        inner,
+        switch: switch.clone(),
+    };
+    let client = ClientConnection::new(transport, SECRET, None).await;
+    (Arc::new(client.unwrap()), switch)
+}
+
+#[tokio::test(start_paused = true)]
+async fn requests_share_an_attempt() {
+    let (client, switch) = connect().await;
+    switch.off();
+
+    let requests: Vec<_> = (0..10)
+        .map(|_| {
+            let client = client.clone();
+            tokio::spawn(async move { client.open_early(somewhere()).await.map(drop) })
+        })
+        .collect();
+    for request in requests {
+        let error = request.await.unwrap().unwrap_err();
+        assert_eq!(error.to_string(), "it is off");
+    }
+    assert_eq!(client.metrics().snapshot().reconnect_attempts, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_during_the_backoff_gets_through() {
+    let (client, switch) = connect().await;
+    switch.off();
+    client.open_early(somewhere()).await.map(drop).unwrap_err();
+    switch.on();
+
+    let start = Instant::now();
+    client.open_early(somewhere()).await.unwrap();
+    assert!(start.elapsed() > Duration::from_millis(500), "no backoff");
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_backoff_is_limited() {
+    let (client, switch) = connect().await;
+    switch.off();
+    let mut longest = Duration::ZERO;
+    for _ in 0..12 {
+        let start = Instant::now();
+        client.open_early(somewhere()).await.map(drop).unwrap_err();
+        longest = longest.max(start.elapsed());
+    }
+    assert!(longest > Duration::from_secs(5), "{longest:?}");
+    assert!(longest < Duration::from_secs(11), "{longest:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_network_ends_the_backoff() {
+    let (client, switch) = connect().await;
+    switch.off();
+    for _ in 0..6 {
+        client.open_early(somewhere()).await.map(drop).unwrap_err();
+    }
+    switch.on();
+
+    let start = Instant::now();
+    let request = {
+        let client = client.clone();
+        tokio::spawn(async move { client.open_early(somewhere()).await.map(drop) })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!request.is_finished());
+    client.rebind().await.unwrap();
+    request.await.unwrap().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+// --- With QUIC ---
+
+/// Runs a server on a runtime of its own.
+fn start_server(socket: &UdpSocket, pki: &PkiPaths, secret: Secret) -> Runtime {
+    let mut config = QuicServerCfg::default();
+    config.tls_cert_key_paths = Some((pki.server_cert.clone(), pki.server_key.clone()));
+    config.alpn_protocols = vec![b"h3".to_vec()];
+    let socket = socket.try_clone().unwrap();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.spawn(async move {
+        let server = QuicServer::new(socket, config).await.unwrap();
+        let (_shutdown, shutdown_rx) = broadcast::channel(1);
+        let acceptor = ConnectionAcceptor::new(server, secret);
+        acceptor.accept_loop(shutdown_rx).await
+    });
+    runtime
+}
+
+/// Ends a server without telling its clients, and waits until it is gone.
+async fn kill(server: Runtime) {
+    tokio::task::spawn_blocking(move || drop(server))
+        .await
+        .unwrap();
+}
+
+fn client_config(server: SocketAddr, pki: &PkiPaths) -> QuicClientCfg {
+    let mut config = QuicClientCfg::new(server, "localhost".to_string());
+    config.alpn_protocols = vec![b"h3".to_vec()];
+    config.root_ca_path = Some(pki.ca_cert.clone());
+    config
+}
+
+async fn echo_server() -> Address {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut reader, mut writer) = stream.split();
+                let _ = tokio::io::copy(&mut reader, &mut writer).await;
+            });
+        }
+    });
+    Address::try_from(addr.to_string().as_str()).unwrap()
+}
+
+async fn echo<T, C>(client: &Client<T, C>, target: &Address) -> io::Result<()>
+where
+    T: Initiator<Connection = C>,
+    C: Connection,
+{
+    let mut stream = client.open_bidirectional(target.clone()).await?;
+    stream.write_all(b"hello").await?;
+    let mut answer = [0; 5];
+    stream.read_exact(&mut answer).await?;
+    assert_eq!(&answer, b"hello");
+    Ok(())
+}
+
+/// A server that was killed and started again does not know the connection. It
+/// can still tell the client so, which would otherwise wait for the idle timeout.
+#[tokio::test]
+#[ntest::timeout(60000)]
+async fn a_restarted_server_is_noticed_at_once() {
+    let pki = generate_pki();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let target = echo_server().await;
+
+    let server = start_server(&socket, &pki, SECRET);
+    let transport = QuicClient::new(client_config(socket.local_addr().unwrap(), &pki)).unwrap();
+    let client = Client::new(transport, SECRET, None).await.unwrap();
+    echo(&client, &target).await.unwrap();
+
+    kill(server).await;
+    let server = start_server(&socket, &pki, SECRET);
+    let start = Instant::now();
+    echo(&client, &target).await.unwrap();
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert_eq!(client.metrics().snapshot().reconnect_succeeded, 1);
+    kill(server).await;
+}
+
+/// The server has moved, and DNS has its new address.
+#[tokio::test]
+#[ntest::timeout(60000)]
+async fn a_server_is_followed_to_its_new_address() {
+    let pki = generate_pki();
+    let old = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let new = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let new_addr = new.local_addr().unwrap();
+    let target = echo_server().await;
+
+    let server = start_server(&old, &pki, SECRET);
+    let mut config = client_config(old.local_addr().unwrap(), &pki);
+    config.resolver = Some(Resolver::new(move || async move { Ok(vec![new_addr]) }));
+    let client = Client::new(QuicClient::new(config).unwrap(), SECRET, None)
+        .await
+        .unwrap();
+    echo(&client, &target).await.unwrap();
+
+    kill(server).await;
+    // Whoever has the old address now does not accept the secret.
+    let other = start_server(&old, &pki, [8; 32]);
+    let server = start_server(&new, &pki, SECRET);
+    echo(&client, &target).await.unwrap();
+    kill(other).await;
+    kill(server).await;
+}
+
+#[tokio::test]
+#[ntest::timeout(60000)]
+async fn a_wrong_secret_is_explained() {
+    let pki = generate_pki();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server = start_server(&socket, &pki, SECRET);
+    let transport = QuicClient::new(client_config(socket.local_addr().unwrap(), &pki)).unwrap();
+
+    let start = Instant::now();
+    let error = Client::new(transport, [8; 32], None).await.map(drop);
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("check that the secret"), "{error}");
+    // As long as for every other mistake
+    assert!(start.elapsed() >= Duration::from_millis(100));
+    kill(server).await;
+}
