@@ -1,0 +1,38 @@
+# Upgrading
+
+Replace the client and the server, and restart them. The sections below say whether old and new versions work together, and which settings have changed.
+
+If you installed the archive, repeat the [installation](./getting-started.md#1-install), and run `sudo systemctl restart ombrac-server` or `ombrac-client`. With Docker, pull the new image and create the container again. `--version` shows what is installed.
+
+While Ombrac is below 1.0, a new minor version can change the behaviour. The changes that you may notice are listed here.
+
+## After v0.8.0
+
+These changes are on the main branch and not released yet.
+
+**Update client and server together.** The protocol has changed to version 2, and clients and servers of v0.8.0 and older can't connect to newer ones or the other way round. A new client then says `the server closed the connection during authentication`, and an old one only `connection lost`. A new server writes to its log that the client speaks version 1. Configuration files can stay as they are, apart from the removed settings.
+
+**Removed**
+
+- The TUN device of the client. An `endpoint.tun` that is left in a configuration is ignored with a warning, and if there is no other endpoint, the client stops. With one of the options `--tun-*`, `--fake-dns` and `--disable-udp-443` it does not start. To carry the traffic of a whole computer, use a [program for that](./getting-started.md#7-use-it) together with the SOCKS5 proxy.
+- The C interface of client and server (`ombrac_client.h` and `ombrac_server.h`), with the static and shared libraries and the XCFramework for iOS. The [Rust library](./library.md) stays, without the features `endpoint-tun` and `ffi`.
+
+**Things that can stop a program from starting**
+
+- `bind` of the client had no effect before. Now it has, and an address that the computer does not have is an error.
+- `max_connections`, `max_concurrent_streams` and `max_concurrent_datagrams` of the server must not be `0`.
+- Unknown fields in the configuration cause a warning. They are ignored as before, so look for spelling mistakes that you have not noticed yet.
+
+**Things that behave differently**
+
+- The secret is not sent any more. Client and server prove to each other that they know it, see [Secret](./configuration.md#secret).
+- `zero_rtt` had no effect before. Now it has, and it is on: a client that reconnects gets its first answer sooner. See [0-RTT](./configuration.md#0-rtt) for the one case in which you may want to turn it off.
+- UDP packets of up to 1280 bytes arrive on every link. Before, they were dropped where the MTU was too small.
+- [Fast open](./configuration.md#fast-open) is on. If a domain can't be reached, applications behind the SOCKS5 and HTTP proxies see a connection that is reset instead of an error. Set `endpoint.fast_open` to `false` for the old behaviour.
+- The server uses one thread per CPU. Set `transport.workers` to change it.
+- The flow-control windows are upper limits now, and grow when a link needs it. On long and fast links this takes more memory than before, see [Flow-control windows](./configuration.md#flow-control-windows).
+- `max_concurrent_streams` and `max_concurrent_datagrams` had no effect before. Check them if you have set them.
+- The UDP port of the SOCKS5 proxy is only open on the address of the proxy. Before, it was open to the network.
+- Two servers with the same `tls_key` must not be reachable at the same address, because each would end the connections of the other.
+
+**For developers.** The Rust API has changed: `ombrac-transport` has a `Stream` trait and `relay()`, `ombrac-client` has `open_early()`, and `copy_bidirectional` and `BufferedStream` are gone.
