@@ -1,0 +1,4 @@
+.git
+.github
+**/target
+**/__pycache__
