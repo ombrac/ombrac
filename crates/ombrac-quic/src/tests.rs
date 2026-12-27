@@ -395,6 +395,115 @@ async fn zero_rtt() {
     endpoint.wait_idle().await;
 }
 
+/// Connects, and waits until the client can use 0-RTT for the next connection.
+async fn connect_for_0rtt(client: &Endpoint, server: &Endpoint) -> [u8; 32] {
+    let connect = client
+        .connect(server.local_addr().unwrap(), "localhost")
+        .unwrap();
+    let accept = async { server.accept().await.unwrap().await.unwrap() };
+    let (connection, accepted) = join!(connect, accept);
+    let connection = connection.unwrap();
+    let binding = connection.channel_binding().unwrap();
+    assert_eq!(binding, accepted.channel_binding().unwrap());
+
+    // Arrives after the session tickets.
+    accepted
+        .open_uni()
+        .await
+        .unwrap()
+        .write_all(b"x")
+        .await
+        .unwrap();
+    connection.accept_uni().await.unwrap();
+    binding
+}
+
+#[tokio::test]
+async fn channel_binding_with_0rtt() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let (client, server) = (factory.endpoint(), factory.endpoint());
+    let first = connect_for_0rtt(&client, &server).await;
+
+    let accept = tokio::spawn({
+        let server = server.clone();
+        async move {
+            let mut incoming = server.accept().await.unwrap().accept().unwrap();
+            incoming.handshake_data().await.unwrap();
+            assert!(incoming.has_0rtt());
+            let (connection, established) = incoming.into_0rtt().unwrap();
+            let early = connection.channel_binding().unwrap();
+            // This is how the server hears of the connection before the handshake is complete.
+            connection.accept_uni().await.unwrap();
+            established.await;
+            assert_eq!(connection.channel_binding().unwrap(), early);
+            (connection, early)
+        }
+    });
+
+    let (connection, accepted) = client
+        .connect(server.local_addr().unwrap(), "localhost")
+        .unwrap()
+        .into_0rtt()
+        .unwrap();
+    let early = connection.channel_binding().unwrap();
+    assert_ne!(early, first);
+    connection
+        .open_uni()
+        .await
+        .unwrap()
+        .write_all(b"x")
+        .await
+        .unwrap();
+    assert!(accepted.await);
+    assert!(!connection.zero_rtt_rejected());
+    assert_eq!(connection.channel_binding().unwrap(), early);
+    let (_connection, seen_by_server) = accept.await.unwrap();
+    assert_eq!(seen_by_server, early);
+}
+
+/// A server that was restarted does not know the session any more.
+#[tokio::test]
+async fn rejected_0rtt_closes_the_connection() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let (client, server) = (factory.endpoint(), factory.endpoint());
+    connect_for_0rtt(&client, &server).await;
+
+    let restarted = factory.endpoint();
+    let accept = tokio::spawn({
+        let restarted = restarted.clone();
+        async move {
+            let connection = restarted.accept().await.unwrap().await.unwrap();
+            // Nothing that was sent early may arrive.
+            connection.accept_uni().await.unwrap_err()
+        }
+    });
+    let (connection, accepted) = client
+        .connect(restarted.local_addr().unwrap(), "localhost")
+        .unwrap()
+        .into_0rtt()
+        .unwrap();
+    let weak = connection.downgrade();
+    let mut stream = connection.open_uni().await.unwrap();
+    stream.write_all(b"x").await.unwrap();
+
+    assert!(!accepted.await);
+    assert!(connection.zero_rtt_rejected());
+    connection.open_uni().await.unwrap_err();
+    stream.write_all(b"x").await.unwrap_err();
+    let reason = timeout(Duration::from_secs(1), accept).await;
+    assert!(matches!(
+        reason.expect("the server has to be told").unwrap(),
+        crate::ConnectionError::ApplicationClosed(_)
+    ));
+
+    assert!(weak.upgrade().is_some_and(|c| c.close_reason().is_some()));
+    drop((stream, connection));
+    client.wait_idle().await;
+    assert!(weak.upgrade().is_none());
+}
+
 #[test]
 #[cfg_attr(
     any(target_os = "solaris", target_os = "illumos"),

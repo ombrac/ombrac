@@ -537,8 +537,8 @@ impl From<ReadError> for io::Error {
     fn from(x: ReadError) -> Self {
         use ReadError::*;
         let kind = match x {
-            Reset { .. } | ZeroRttRejected => io::ErrorKind::ConnectionReset,
-            ConnectionLost(_) | ClosedStream => io::ErrorKind::NotConnected,
+            Reset { .. } => io::ErrorKind::ConnectionReset,
+            ConnectionLost(_) | ClosedStream | ZeroRttRejected => io::ErrorKind::NotConnected,
         };
         Self::new(kind, x)
     }
@@ -564,8 +564,7 @@ impl From<ResetError> for io::Error {
     fn from(x: ResetError) -> Self {
         use ResetError::*;
         let kind = match x {
-            ZeroRttRejected => io::ErrorKind::ConnectionReset,
-            ConnectionLost(_) => io::ErrorKind::NotConnected,
+            ConnectionLost(_) | ZeroRttRejected => io::ErrorKind::NotConnected,
         };
         Self::new(kind, x)
     }

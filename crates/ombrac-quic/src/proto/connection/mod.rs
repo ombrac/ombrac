@@ -22,7 +22,7 @@ use crate::proto::{
     cid_queue::CidQueue,
     coding::BufMutExt,
     config::{ServerConfig, TransportConfig},
-    crypto::{self, KeyPair, Keys, PacketKey},
+    crypto::{self, ExportKeyingMaterialError, KeyPair, Keys, PacketKey},
     frame::{self, Close, Datagram, FrameStruct, NewConnectionId, NewToken},
     packet::{
         FixedLengthConnectionIdParser, Header, InitialHeader, InitialPacket, LongType, Packet,
@@ -57,7 +57,7 @@ mod packet_builder;
 use packet_builder::PacketBuilder;
 
 mod packet_crypto;
-use packet_crypto::{PrevCrypto, ZeroRttCrypto};
+use packet_crypto::{PrevCrypto, ZeroRttCrypto, zero_rtt_binding};
 
 mod paths;
 pub use paths::RttEstimator;
@@ -149,6 +149,8 @@ pub struct Connection {
     zero_rtt_enabled: bool,
     /// Set if 0-RTT is supported, then cleared when no longer needed.
     zero_rtt_crypto: Option<ZeroRttCrypto>,
+    /// What [`Connection::channel_binding()`] returns if 0-RTT is used and not rejected
+    zero_rtt_binding: Option<[u8; 32]>,
     key_phase: bool,
     /// How many packets are in the current key phase. Used only for `Data` space.
     key_phase_size: u64,
@@ -179,6 +181,7 @@ pub struct Connection {
     /// spoofing key updates.
     next_crypto: Option<KeyPair<Box<dyn PacketKey>>>,
     accepted_0rtt: bool,
+    rejected_0rtt: bool,
     /// Whether the idle timer should be reset the next time an ack-eliciting packet is transmitted.
     permit_idle_reset: bool,
     /// Negotiated idle timeout
@@ -291,6 +294,7 @@ impl Connection {
             side: connection_side,
             zero_rtt_enabled: false,
             zero_rtt_crypto: None,
+            zero_rtt_binding: None,
             key_phase: false,
             // A small initial key phase size ensures peers that don't handle key updates correctly
             // fail sooner rather than later. It's okay for both peers to do this, as the first one
@@ -312,6 +316,7 @@ impl Connection {
             prev_crypto: None,
             next_crypto: None,
             accepted_0rtt: false,
+            rejected_0rtt: false,
             permit_idle_reset: true,
             idle_timeout: match config.max_idle_timeout {
                 None | Some(VarInt(0)) => None,
@@ -1335,9 +1340,37 @@ impl Connection {
         self.accepted_0rtt
     }
 
+    /// For clients, if the handshake is complete and the peer did not accept the 0-RTT data packets
+    pub fn rejected_0rtt(&self) -> bool {
+        self.rejected_0rtt
+    }
+
     /// Whether 0-RTT is/was possible during the handshake
     pub fn has_0rtt(&self) -> bool {
         self.zero_rtt_enabled
+    }
+
+    /// A value that only the two ends of this connection can compute
+    ///
+    /// Credentials that are combined with it prove something about this connection alone. Whoever
+    /// relays them between two connections of its own can't make the values of both match.
+    ///
+    /// This is a TLS exporter. It is not available to 0-RTT data, for which the value depends on
+    /// the 0-RTT keys instead. It stays the same when the handshake is complete, unless 0-RTT was
+    /// rejected.
+    ///
+    /// Fails before the handshake is complete if there is no 0-RTT.
+    pub fn channel_binding(&self) -> Result<[u8; 32], ExportKeyingMaterialError> {
+        if let Some(binding) = self.zero_rtt_binding {
+            return Ok(binding);
+        }
+        let mut binding = [0; 32];
+        self.crypto.export_keying_material(
+            &mut binding,
+            b"EXPORTER-ombrac-channel-binding",
+            b"",
+        )?;
+        Ok(binding)
     }
 
     /// Whether there are any pending retransmits
@@ -2034,6 +2067,7 @@ impl Connection {
         }
         trace!("0-RTT enabled");
         self.zero_rtt_enabled = true;
+        self.zero_rtt_binding = Some(zero_rtt_binding(&*packet));
         self.zero_rtt_crypto = Some(ZeroRttCrypto { header, packet });
     }
 
@@ -2531,6 +2565,8 @@ impl Connection {
                             debug_assert!(self.side.is_client());
                             debug!("0-RTT rejected");
                             self.accepted_0rtt = false;
+                            self.rejected_0rtt = true;
+                            self.zero_rtt_binding = None;
                             self.streams.zero_rtt_rejected();
 
                             // Discard already-queued frames

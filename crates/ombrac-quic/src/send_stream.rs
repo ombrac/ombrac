@@ -405,8 +405,8 @@ impl From<WriteError> for io::Error {
     fn from(x: WriteError) -> Self {
         use WriteError::*;
         let kind = match x {
-            Stopped(_) | ZeroRttRejected => io::ErrorKind::ConnectionReset,
-            ConnectionLost(_) | ClosedStream => io::ErrorKind::NotConnected,
+            Stopped(_) => io::ErrorKind::ConnectionReset,
+            ConnectionLost(_) | ClosedStream | ZeroRttRejected => io::ErrorKind::NotConnected,
         };
         Self::new(kind, x)
     }
@@ -432,8 +432,7 @@ impl From<StoppedError> for io::Error {
     fn from(x: StoppedError) -> Self {
         use StoppedError::*;
         let kind = match x {
-            ZeroRttRejected => io::ErrorKind::ConnectionReset,
-            ConnectionLost(_) => io::ErrorKind::NotConnected,
+            ConnectionLost(_) | ZeroRttRejected => io::ErrorKind::NotConnected,
         };
         Self::new(kind, x)
     }
