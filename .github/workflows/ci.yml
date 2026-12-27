@@ -17,7 +17,8 @@ concurrency:
 # GitHub keeps 10 GB of caches for the repository and then drops the ones that
 # were not used for the longest time. One run fills most of that, so only main
 # saves caches. Pull requests read those. What a pull request would save, no
-# other branch could read.
+# other branch could read. After a change of the dependencies main starts without
+# build output, as it would save the old output along with the new one.
 env:
   CARGO_TERM_COLOR: always
   # Debug info of the dependencies takes a third of the cache of a debug build
@@ -79,10 +80,16 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Cache Rust dependencies
+        id: cache
         uses: Swatinem/rust-cache@master
         with:
           key: ${{ matrix.target }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Drop build output of other dependencies
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: rm -rf target
 
       - name: Install dependencies for Windows
         if: startsWith(matrix.os, 'windows')
@@ -175,10 +182,16 @@ jobs:
           toolchain: stable
 
       - name: Cache Rust dependencies
+        id: cache
         uses: Swatinem/rust-cache@master
         with:
           key: ios
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Drop build output of other dependencies
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: rm -rf target
 
       - name: Install dependencies
         run: |
@@ -209,10 +222,16 @@ jobs:
           toolchain: stable
 
       - name: Cache Rust dependencies
+        id: cache
         uses: Swatinem/rust-cache@master
         with:
           key: android
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Drop build output of other dependencies
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: rm -rf target
 
       - name: Install dependencies
         run: |
@@ -301,10 +320,16 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Cache Rust dependencies
+        id: cache
         uses: Swatinem/rust-cache@master
         with:
           key: dry-publish
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Drop build output of other dependencies
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: rm -rf target
 
       - name: Dry-run publish
         run: cargo publish --dry-run --workspace

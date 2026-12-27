@@ -1,13 +1,11 @@
 FROM rust:slim AS toolchain
 
 RUN apt update && \
-    apt install -y \
+    apt install -y --no-install-recommends \
       musl-tools \
       cmake \
-      clang \
-      gcc-x86-64-linux-gnu \
-      gcc-aarch64-linux-gnu && \
-    rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl && \
+      make \
+      clang && \
     cargo install cargo-chef --version 0.1.79 --locked
 
 ARG TARGETARCH
@@ -19,6 +17,7 @@ RUN case ${TARGETARCH} in \
       *) echo "Unsupported TARGETARCH: ${TARGETARCH}"; exit 1 ;; \
     esac && \
     echo "Building for RUST_TARGET: ${RUST_TARGET}" && \
+    rustup target add "${RUST_TARGET}" && \
     printf '[build]\ntarget = "%s"\n' "${RUST_TARGET}" > "${CARGO_HOME}/config.toml"
 
 WORKDIR /usr/src/ombrac
