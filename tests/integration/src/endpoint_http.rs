@@ -181,6 +181,75 @@ async fn http_proxy_plain_get_returns_origin_body() -> io::Result<()> {
     Ok(())
 }
 
+/// The destination gets a request as if there was no proxy, and in particular
+/// not the password for the proxy.
+#[tokio::test]
+#[ntest::timeout(60000)]
+async fn http_proxy_keeps_what_is_meant_for_it() -> io::Result<()> {
+    let (proxy_addr, shutdown) = build_http_proxy().await;
+    let origin = TcpListener::bind("127.0.0.1:0").await?;
+    let origin_addr = origin.local_addr()?;
+
+    let mut client = TcpStream::connect(proxy_addr).await?;
+    let request = format!(
+        "POST http://user:password@{origin_addr}/path?query=1 HTTP/1.1\r\n\
+         Host: another.example\r\n\
+         Proxy-Authorization: Basic c2VjcmV0\r\n\
+         Proxy-Connection: keep-alive\r\n\
+         Connection: keep-alive, X-Hop\r\n\
+         X-Hop: 1\r\n\
+         X-End: 2\r\n\
+         Content-Length: 4\r\n\r\nbody"
+    );
+    client.write_all(request.as_bytes()).await?;
+
+    let (mut stream, _) = origin.accept().await?;
+    let mut received = Vec::new();
+    while !received.ends_with(b"\r\n\r\nbody") {
+        assert_ne!(stream.read_buf(&mut received).await?, 0);
+    }
+    let received = String::from_utf8(received).unwrap().to_lowercase();
+    let mut lines: Vec<_> = received.split("\r\n").collect();
+    lines.sort();
+    let host = format!("host: {origin_addr}");
+    let mut expected = vec![
+        "",
+        "body",
+        "content-length: 4",
+        &host,
+        "post /path?query=1 http/1.1",
+        "x-end: 2",
+    ];
+    expected.sort();
+    assert_eq!(lines, expected);
+
+    // The end of the connection to the destination is not the end of this one.
+    for _ in 0..2 {
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
+            .await?;
+        let mut response = Vec::new();
+        while !response.ends_with(b"\r\n\r\nok") {
+            assert_ne!(client.read_buf(&mut response).await?, 0);
+        }
+        let response = String::from_utf8(response).unwrap().to_lowercase();
+        assert!(!response.contains("connection:"), "{response}");
+
+        client
+            .write_all(format!("GET http://{origin_addr} HTTP/1.1\r\n\r\n").as_bytes())
+            .await?;
+        (stream, _) = origin.accept().await?;
+        let mut received = Vec::new();
+        while !received.ends_with(b"\r\n\r\n") {
+            assert_ne!(stream.read_buf(&mut received).await?, 0);
+        }
+        assert!(received.starts_with(b"GET / HTTP/1.1\r\n"));
+    }
+
+    let _ = shutdown.send(());
+    Ok(())
+}
+
 #[tokio::test]
 #[ntest::timeout(60000)]
 async fn http_proxy_connect_creates_tcp_tunnel() -> io::Result<()> {

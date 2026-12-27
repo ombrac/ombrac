@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, combinators::BoxBody};
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
+use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -65,6 +66,7 @@ impl Server {
                         Ok(res) => res,
                         Err(e) => {
                             error!(error = %e, "failed to accept connection");
+                            super::pause_after_accept_error().await;
                             continue;
                         }
                     };
@@ -214,7 +216,7 @@ impl Server {
     }
 
     async fn handle_http(
-        req: Request<hyper::body::Incoming>,
+        mut req: Request<hyper::body::Incoming>,
         outbound_conn: TunnelStream<QuicStream>,
         remote_addr: SocketAddr,
         target_addr: Address,
@@ -238,10 +240,15 @@ impl Server {
             }
         });
 
+        request_for_origin(&mut req);
+
         // Fails if the server can't reach the destination, among others. The
         // task above logs the reason.
         match sender.send_request(req).await {
-            Ok(resp) => Ok(resp.map(|b| b.boxed())),
+            Ok(mut resp) => {
+                remove_connection_headers(resp.headers_mut());
+                Ok(resp.map(|b| b.boxed()))
+            }
             Err(_) => Ok(Self::create_error_response(StatusCode::SERVICE_UNAVAILABLE)),
         }
     }
@@ -278,6 +285,49 @@ impl Server {
         *resp.status_mut() = status;
         resp
     }
+}
+
+/// Turns a request to a proxy into the one that the destination expects.
+///
+/// Clients address a proxy with the full URL, and may add headers for it. The
+/// destination must not see them: they can hold a password.
+fn request_for_origin<B>(req: &mut Request<B>) {
+    remove_connection_headers(req.headers_mut());
+    req.headers_mut().remove(header::PROXY_AUTHORIZATION);
+
+    // The URL decides about the host, not the header (RFC 9112, section 3.2.2).
+    let host = req.uri().authority().map(|authority| {
+        let authority = authority.as_str();
+        // Without a user name and password
+        authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host)
+    });
+    if let Some(host) = host.and_then(|host| HeaderValue::from_str(host).ok()) {
+        req.headers_mut().insert(header::HOST, host);
+    }
+
+    let path = req.uri().path_and_query().cloned();
+    *req.uri_mut() = path.map_or_else(|| Uri::from_static("/"), Uri::from);
+}
+
+/// Removes the headers that are about one connection and end at a proxy
+/// (RFC 9110, section 7.6.1). The body keeps its headers, `hyper` handles them.
+fn remove_connection_headers(headers: &mut HeaderMap) {
+    let named: Vec<HeaderName> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|name| name.trim().parse().ok())
+        .filter(|name| *name != header::TRANSFER_ENCODING && *name != header::CONTENT_LENGTH)
+        .collect();
+    for name in named {
+        headers.remove(name);
+    }
+    headers.remove(header::CONNECTION);
+    headers.remove("proxy-connection");
+    headers.remove("keep-alive");
 }
 
 fn empty_body() -> BoxBody<Bytes, hyper::Error> {

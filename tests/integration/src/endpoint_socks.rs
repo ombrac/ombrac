@@ -414,6 +414,81 @@ async fn socks_udp_oversized_datagram_keeps_association() -> io::Result<()> {
     Ok(())
 }
 
+/// The relay is only for the client that asked for it, and one packet that makes
+/// no sense must not end it.
+#[tokio::test]
+#[ntest::timeout(60000)]
+async fn socks_udp_ignores_strangers_and_malformed_datagrams() -> io::Result<()> {
+    let (proxy_addr, shutdown) = build_socks_proxy().await;
+    let target = UdpSocket::bind("127.0.0.1:0").await?;
+
+    let mut control = TcpStream::connect(proxy_addr).await?;
+    negotiate_no_auth(&mut control).await?;
+    control
+        .write_all(&[
+            SOCKS5_VERSION,
+            CMD_ASSOCIATE,
+            0x00,
+            ATYP_IPV4,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ])
+        .await?;
+    let mut reply = [0u8; 10];
+    control.read_exact(&mut reply).await?;
+    assert_eq!(reply[1], 0x00, "associate should succeed");
+    let relay = ("127.0.0.1", u16::from_be_bytes([reply[8], reply[9]]));
+
+    // Not reachable through the other addresses of this host.
+    let same_port = UdpSocket::bind(("127.0.0.2", relay.1)).await;
+    if cfg!(any(target_os = "linux", target_os = "windows")) {
+        same_port.expect("the relay listens on more than the address of the proxy");
+    }
+
+    let packet = |payload: &[u8]| {
+        let mut packet = vec![0x00, 0x00, 0x00, ATYP_IPV4, 127, 0, 0, 1];
+        packet.extend_from_slice(&target.local_addr().unwrap().port().to_be_bytes());
+        packet.extend_from_slice(payload);
+        packet
+    };
+
+    // Another host, which only Linux lets us be here, comes first.
+    #[cfg(target_os = "linux")]
+    {
+        let other_host = UdpSocket::bind("127.0.0.3:0").await?;
+        other_host.send_to(&packet(b"other host"), relay).await?;
+    }
+
+    let client = UdpSocket::bind("127.0.0.1:0").await?;
+    client.send_to(&[0x00, 0x00, 0x00, 0x09], relay).await?;
+    client.send_to(b"", relay).await?;
+    client.send_to(&packet(b"first"), relay).await?;
+
+    let mut buf = [0u8; 64];
+    let (n, server) = target.recv_from(&mut buf).await?;
+    assert_eq!(&buf[..n], b"first");
+
+    let other_program = UdpSocket::bind("127.0.0.1:0").await?;
+    other_program
+        .send_to(&packet(b"other program"), relay)
+        .await?;
+    client.send_to(&packet(b"second"), relay).await?;
+    let (n, _) = target.recv_from(&mut buf).await?;
+    assert_eq!(&buf[..n], b"second");
+
+    target.send_to(b"answer", server).await?;
+    let (n, _) = client.recv_from(&mut buf).await?;
+    assert_eq!(&buf[10..n], b"answer");
+
+    drop(control);
+    let _ = shutdown.send(());
+    Ok(())
+}
+
 #[tokio::test]
 #[ntest::timeout(60000)]
 async fn socks_fast_open_resets_the_connection_when_connect_fails() -> io::Result<()> {

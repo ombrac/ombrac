@@ -24,8 +24,8 @@ use protocol::{Address, Reply, Request, VERSION, encode_reply};
 
 #[cfg(feature = "datagram")]
 use {
-    crate::connection::UdpSession, bytes::Bytes, protocol::UdpPacket, std::net::IpAddr,
-    tokio::net::UdpSocket,
+    crate::connection::UdpSession, bytes::Bytes, ombrac_macros::debug, protocol::UdpPacket,
+    std::net::IpAddr, tokio::net::UdpSocket,
 };
 
 /// SOCKS5 server bound to a [`Client`].
@@ -71,6 +71,7 @@ impl Server {
                         Ok(pair) => pair,
                         Err(_err) => {
                             error!("socks: failed to accept connection: {_err}");
+                            super::pause_after_accept_error().await;
                             continue;
                         }
                     };
@@ -233,10 +234,14 @@ async fn handle_associate(
     stream: &mut TcpStream,
 ) -> io::Result<()> {
     let peer = stream.peer_addr()?;
-    let local_ip = stream.local_addr()?.ip();
+    // The address that the client has reached this proxy at. Listening on more
+    // than that would offer the relay to other networks.
+    let mut local_addr = stream.local_addr()?;
+    local_addr.set_ip(local_addr.ip().to_canonical());
+    local_addr.set_port(0);
 
-    let relay_socket = UdpSocket::bind(bind_addr_for(local_ip)).await?;
-    let relay_addr = SocketAddr::new(local_ip, relay_socket.local_addr()?.port());
+    let relay_socket = UdpSocket::bind(local_addr).await?;
+    let relay_addr = relay_socket.local_addr()?;
     info!(src_addr = %peer, relay_addr = %relay_addr, "socks: udp associate started");
 
     stream
@@ -244,7 +249,7 @@ async fn handle_associate(
         .await?;
 
     let session = client.open_associate();
-    let result = udp_relay_loop(stream, relay_socket, session).await;
+    let result = udp_relay_loop(stream, peer.ip().to_canonical(), relay_socket, session).await;
     if let Err(ref err) = result
         && !matches!(
             err.kind(),
@@ -256,26 +261,18 @@ async fn handle_associate(
     result
 }
 
-/// Picks an unspecified bind address matching the control connection's family.
-#[cfg(feature = "datagram")]
-fn bind_addr_for(ip: IpAddr) -> SocketAddr {
-    let unspecified = match ip {
-        IpAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-        IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
-    };
-    SocketAddr::new(unspecified, 0)
-}
-
 /// The bidirectional UDP relay loop.
 ///
 /// - SOCKS client -> relay socket -> ombrac tunnel -> destination
 /// - destination -> ombrac tunnel -> relay socket -> SOCKS client
 ///
 /// The TCP control connection is polled concurrently; its closure ends the
-/// association, as mandated by RFC 1928.
+/// association, as mandated by RFC 1928. So is that packets from any other host
+/// than the client are dropped. Its first packet decides about the port.
 #[cfg(feature = "datagram")]
 async fn udp_relay_loop(
     stream: &mut TcpStream,
+    client_ip: IpAddr,
     relay_socket: UdpSocket,
     mut session: UdpSession<QuicClient, QuicConnection>,
 ) -> io::Result<()> {
@@ -300,19 +297,37 @@ async fn udp_relay_loop(
                 if let Some(dest) = client_addr {
                     let from = Address::try_from(from)?;
                     let packet = UdpPacket::encode_unfragmented(&from, &data);
-                    relay_socket.send_to(&packet, dest).await?;
+                    if let Err(_err) = relay_socket.send_to(&packet, dest).await {
+                        warn!("socks: failed to send udp packet to client: {_err}");
+                    }
                 } else {
                     warn!("socks: tunnel packet arrived before client, discarding");
                 }
             }
 
             result = relay_socket.recv_from(&mut buf) => {
-                let (len, src) = result?;
+                let (len, src) = match result {
+                    Ok(received) => received,
+                    // Windows reports here that an earlier packet to the client
+                    // was refused.
+                    Err(err) if err.kind() == io::ErrorKind::ConnectionReset => continue,
+                    Err(err) => return Err(err),
+                };
+                if src.ip() != client_ip || client_addr.is_some_and(|addr| addr != src) {
+                    debug!("socks: dropping udp packet from {src}, which is not the client");
+                    continue;
+                }
+                let packet = match UdpPacket::from_buf(Bytes::copy_from_slice(&buf[..len])) {
+                    Ok(packet) => packet,
+                    Err(_err) => {
+                        warn!("socks: dropping malformed udp packet: {_err}");
+                        continue;
+                    }
+                };
                 if client_addr.is_none() {
                     client_addr = Some(src);
                     info!(client_addr = %src, "socks: first udp packet from client");
                 }
-                let packet = UdpPacket::from_buf(Bytes::copy_from_slice(&buf[..len]))?;
                 // Fragmented datagrams are unsupported; drop per RFC 1928.
                 if packet.frag != 0 {
                     warn!("socks: dropping fragmented udp datagram");
