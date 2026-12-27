@@ -14,8 +14,8 @@ These changes are on the main branch and not released yet.
 
 **Removed**
 
-- The TUN device of the client. The settings in `endpoint.tun` and the `--tun-*`, `--fake-dns` and `--disable-udp-443` options are gone. To carry the traffic of a whole computer, use a [program for that](./getting-started.md#7-use-it) together with the SOCKS5 proxy.
-- The C interface of client and server (`ombrac_client.h` and `ombrac_server.h`), and with it the XCFramework for iOS. The [Rust library](./library.md) stays.
+- The TUN device of the client. An `endpoint.tun` that is left in a configuration is ignored with a warning, and if there is no other endpoint, the client stops. With one of the options `--tun-*`, `--fake-dns` and `--disable-udp-443` it does not start. To carry the traffic of a whole computer, use a [program for that](./getting-started.md#7-use-it) together with the SOCKS5 proxy.
+- The C interface of client and server (`ombrac_client.h` and `ombrac_server.h`), with the static and shared libraries and the XCFramework for iOS. The [Rust library](./library.md) stays, without the features `endpoint-tun` and `ffi`.
 
 **Things that can stop a program from starting**
 
