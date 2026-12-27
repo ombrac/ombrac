@@ -1,7 +1,7 @@
-use std::fmt;
-use std::io;
 use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::{fmt, io, iter};
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,12 @@ pub const PROTOCOL_VERSION: u8 = 0x02;
 
 /// Maximum domain name length in bytes (RFC 1035).
 pub const MAX_DOMAIN_LENGTH: usize = 255;
+
+/// The largest UDP packet that is split if it does not fit into a datagram.
+///
+/// Every link that IPv6 can use lets a packet of this size pass, so applications
+/// rely on it. QUIC needs at least 1200 bytes, and gives up with less.
+pub const MAX_SPLIT_LENGTH: usize = 1280;
 
 /// Bincode configuration for protocol message serialization.
 static BINCODE_CONFIG: LazyLock<bincode::config::Configuration> =
@@ -114,9 +120,8 @@ impl fmt::Display for Refusal {
 
 /// UDP packet representation with support for fragmentation.
 ///
-/// Large UDP packets are automatically fragmented when they exceed the
-/// transport layer's maximum datagram size. Fragments are reassembled
-/// on the receiving side.
+/// See [`encode_datagrams`](Self::encode_datagrams) for when a packet is split.
+/// Fragments are reassembled on the receiving side.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UdpPacket {
     /// Complete unfragmented packet.
@@ -148,20 +153,50 @@ pub enum UdpPacket {
 }
 
 impl UdpPacket {
-    /// Calculates the overhead for a fragmented packet.
+    /// Encodes a packet for a connection whose datagrams have room for `max_size`
+    /// bytes.
     ///
-    /// This includes the fixed overhead (discriminant, session_id, fragment_id,
-    /// fragment_index, fragment_count) plus the maximum possible address overhead.
+    /// Usually that is a single datagram. A packet that does not fit is split if
+    /// it has at most [`MAX_SPLIT_LENGTH`] bytes. A larger one remains too large,
+    /// so that sending it fails, and the application notices that it has to send
+    /// less at a time.
     ///
-    /// Returns the maximum overhead in bytes for fragmentation calculations.
-    pub fn fragmented_overhead() -> usize {
-        // Discriminant (1 byte) + session_id (8 bytes) + fragment_id (4 bytes) +
-        // fragment_index (2 bytes) + fragment_count (2 bytes)
-        const FIXED_OVERHEAD: usize = 1 + 8 + 4 + 2 + 2;
-        // Maximum address overhead: discriminant (1 byte) + length (2 bytes) +
-        // max domain (255 bytes) + port (2 bytes)
-        const MAX_ADDRESS_OVERHEAD: usize = 1 + 2 + MAX_DOMAIN_LENGTH + 2;
-        FIXED_OVERHEAD + MAX_ADDRESS_OVERHEAD
+    /// # Errors
+    ///
+    /// Returns an error if serialization fails.
+    pub fn encode_datagrams(
+        session_id: u64,
+        address: Address,
+        data: Bytes,
+        max_size: Option<usize>,
+    ) -> io::Result<impl Iterator<Item = Bytes>> {
+        /// Tells the fragments of different packets apart, on any connection.
+        static NEXT_FRAGMENT_ID: AtomicU32 = AtomicU32::new(0);
+        /// Bytes that a fragment needs in addition to what a whole packet needs.
+        const FRAGMENT_FIELDS: usize = 8;
+
+        let whole = UdpPacket::Unfragmented {
+            session_id,
+            address: address.clone(),
+            data: data.clone(),
+        }
+        .encode()?;
+
+        let overhead = whole.len() - data.len() + FRAGMENT_FIELDS;
+        let room = max_size.map_or(0, |max| max.saturating_sub(overhead));
+        let fits = max_size.is_none_or(|max| whole.len() <= max);
+        if fits || data.len() > MAX_SPLIT_LENGTH || room == 0 {
+            return Ok(iter::once(whole).chain(Vec::new()));
+        }
+
+        let id = NEXT_FRAGMENT_ID.fetch_add(1, Ordering::Relaxed);
+        // Of the same size, as the room for them may still shrink.
+        let size = data.len().div_ceil(data.len().div_ceil(room));
+        let mut fragments = Self::split_packet(session_id, address, data, size, id)
+            .map(|fragment| fragment.encode())
+            .collect::<io::Result<Vec<_>>>()?;
+        let first = fragments.remove(0);
+        Ok(iter::once(first).chain(fragments))
     }
 
     /// Splits a large packet into fragments.
@@ -184,18 +219,14 @@ impl UdpPacket {
         max_payload_size: usize,
         fragment_id: u32,
     ) -> impl Iterator<Item = UdpPacket> {
-        // Split data into chunks, ensuring each chunk fits within max_payload_size
-        let data_chunks: Vec<Bytes> = data
-            .chunks(max_payload_size)
-            .map(Bytes::copy_from_slice)
-            .collect();
-        let fragment_count = data_chunks.len() as u16;
+        let fragment_count = data.len().div_ceil(max_payload_size) as u16;
 
         // Ensure fragment_count fits in u16
         assert!(fragment_count > 0, "fragment_count must be greater than 0");
 
-        data_chunks.into_iter().enumerate().map(move |(i, chunk)| {
-            let fragment_index = i as u16;
+        (0..fragment_count).map(move |fragment_index| {
+            let start = usize::from(fragment_index) * max_payload_size;
+            let chunk = data.slice(start..data.len().min(start + max_payload_size));
             UdpPacket::Fragmented {
                 session_id,
                 fragment_id,
@@ -836,12 +867,53 @@ mod tests {
         assert_eq!(reassembled, original);
     }
 
-    // ── Group F: fragmented_overhead() + Address Display ────────────────────
+    #[test]
+    fn test_encode_datagrams_makes_packets_fit() {
+        let addresses = [
+            make_ipv4_addr(),
+            Address::Domain(Bytes::from(vec![b'a'; MAX_DOMAIN_LENGTH]), u16::MAX),
+        ];
+        // The smallest room that QUIC guarantees is somewhat above 1150 bytes.
+        for (address, max) in addresses.iter().flat_map(|a| [(a, 1150), (a, 1300)]) {
+            for len in 0..=MAX_SPLIT_LENGTH {
+                let data = Bytes::from(vec![7; len]);
+                let datagrams: Vec<_> =
+                    UdpPacket::encode_datagrams(u64::MAX, address.clone(), data.clone(), Some(max))
+                        .unwrap()
+                        .collect();
+                assert!(datagrams.len() <= 2);
+                let mut received = Vec::new();
+                for datagram in &datagrams {
+                    assert!(datagram.len() <= max, "{len}: {}", datagram.len());
+                    match UdpPacket::decode(datagram).unwrap() {
+                        UdpPacket::Unfragmented { data, .. } => {
+                            assert_eq!(datagrams.len(), 1);
+                            received.extend_from_slice(&data);
+                        }
+                        UdpPacket::Fragmented { data, .. } => {
+                            assert_eq!(datagrams.len(), 2);
+                            received.extend_from_slice(&data);
+                        }
+                    }
+                }
+                assert_eq!(received, data);
+            }
+        }
+    }
 
     #[test]
-    fn test_fragmented_overhead_value() {
-        assert_eq!(UdpPacket::fragmented_overhead(), 277);
+    fn test_encode_datagrams_leaves_large_packets_alone() {
+        for max in [Some(1150), None] {
+            let data = Bytes::from(vec![7; MAX_SPLIT_LENGTH + 1]);
+            let mut datagrams =
+                UdpPacket::encode_datagrams(1, make_ipv4_addr(), data.clone(), max).unwrap();
+            let datagram = datagrams.next().unwrap();
+            assert!(datagram.len() > data.len());
+            assert_eq!(datagrams.next(), None);
+        }
     }
+
+    // ── Group F: Address Display ─────────────────────────────────────────────
 
     #[test]
     fn test_address_display_ipv4() {

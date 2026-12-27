@@ -72,8 +72,6 @@ impl Connection for MockConnection {
     }
 
     fn max_datagram_size(&self) -> Option<usize> {
-        // Use a reasonable MTU size that allows for fragmentation testing
-        // This should be larger than the fragmented_overhead() (~277 bytes)
         Some(1500)
     }
 

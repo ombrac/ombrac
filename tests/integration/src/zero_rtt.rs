@@ -1,9 +1,8 @@
 //! Requests that arrive together with the handshake.
 
-use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -13,60 +12,9 @@ use ombrac::protocol::Address;
 use ombrac_client::connection::ClientConnection;
 use ombrac_transport::quic;
 
+use crate::network::Network;
 use crate::reconnect::{SECRET, client_config, kill, start_server};
 use crate::tls_modes::{PkiPaths, generate_pki};
-
-/// Somebody between the clients and the server.
-#[derive(Default)]
-struct Network {
-    /// Holds back what the server sends.
-    mute_server: AtomicBool,
-    /// What clients have sent.
-    recorded: Mutex<Vec<Vec<u8>>>,
-}
-
-impl Network {
-    /// Passes packets on to the server. Returns the address for the clients.
-    async fn start(self: Arc<Self>, server: SocketAddr) -> SocketAddr {
-        let front = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let addr = front.local_addr().unwrap();
-        tokio::spawn(async move {
-            let mut clients = HashMap::new();
-            let mut packet = [0; 2048];
-            loop {
-                let Ok((len, client)) = front.recv_from(&mut packet).await else {
-                    continue;
-                };
-                let packet = &packet[..len];
-                self.recorded.lock().unwrap().push(packet.to_vec());
-                if !clients.contains_key(&client) {
-                    let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                    let back = Arc::new(back);
-                    clients.insert(client, back.clone());
-                    tokio::spawn(self.clone().pass_back(back, front.clone(), client));
-                }
-                let _ = clients[&client].send_to(packet, server).await;
-            }
-        });
-        addr
-    }
-
-    async fn pass_back(
-        self: Arc<Self>,
-        back: Arc<tokio::net::UdpSocket>,
-        front: Arc<tokio::net::UdpSocket>,
-        client: SocketAddr,
-    ) {
-        let mut packet = [0; 2048];
-        loop {
-            if let Ok(len) = back.recv(&mut packet).await
-                && !self.mute_server.load(Ordering::Relaxed)
-            {
-                let _ = front.send_to(&packet[..len], client).await;
-            }
-        }
-    }
-}
 
 /// A destination that counts its visitors.
 async fn counting_server() -> (Address, Arc<AtomicUsize>) {
