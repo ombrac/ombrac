@@ -62,7 +62,6 @@ ombrac-macros = { workspace = true }
 ombrac-transport = { workspace = true, features = ["quic"] }
 
 bytes = { workspace = true }
-blake3 = { workspace = true }
 bincode = { workspace = true }
 futures = { workspace = true }
 arc-swap = { workspace = true }

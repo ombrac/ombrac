@@ -11,6 +11,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 
+use ombrac::auth;
 use ombrac::protocol::{self, Address, Secret, ServerAuthResponse};
 use ombrac_client::client::Client;
 use ombrac_client::connection::ClientConnection;
@@ -24,7 +25,10 @@ use tests_support::mock_transport::{
 
 use crate::tls_modes::{PkiPaths, generate_pki};
 
-const SECRET: Secret = [7; 32];
+pub(crate) const SECRET: Secret = [7; 32];
+
+/// How long the server that can be switched off takes to accept a secret.
+const ANSWER_DELAY: Duration = Duration::from_millis(300);
 
 fn somewhere() -> Address {
     Address::try_from("192.0.2.1:80").unwrap()
@@ -34,6 +38,9 @@ fn somewhere() -> Address {
 
 struct Switch {
     up: AtomicBool,
+    refuses: AtomicBool,
+    /// Whether it proves that it knows the secret.
+    genuine: AtomicBool,
     connection: Mutex<Option<MockConnection>>,
 }
 
@@ -50,6 +57,7 @@ impl Switch {
 
 struct Unreliable {
     inner: MockInitiator,
+    verifies_server: bool,
     switch: Arc<Switch>,
 }
 
@@ -68,36 +76,57 @@ impl Initiator for Unreliable {
         Ok(())
     }
 
+    fn verifies_server(&self) -> bool {
+        self.verifies_server
+    }
+
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.inner.local_addr()
     }
 }
 
-/// Accepts connections and any secret. Nothing answers to requests.
+/// Accepts connections, and after some time any secret. Nothing answers to
+/// requests.
 async fn serve(acceptor: MockAcceptor, switch: Arc<Switch>) {
     while let Ok(connection) = acceptor.accept().await {
         let mut stream = connection.accept_bidirectional().await.unwrap();
         let len = stream.read_u32().await.unwrap() as usize;
         stream.read_exact(&mut vec![0; len]).await.unwrap();
-        let answer = protocol::encode(&ServerAuthResponse::Ok).unwrap();
+        tokio::time::sleep(ANSWER_DELAY).await;
+        if switch.refuses.load(Ordering::Relaxed) {
+            continue;
+        }
+        let secret = if switch.genuine.load(Ordering::Relaxed) {
+            SECRET
+        } else {
+            [8; 32]
+        };
+        let proof = auth::server_proof(&secret, &connection.binding().unwrap());
+        let answer = protocol::encode(&ServerAuthResponse::Ok { proof }).unwrap();
         stream.write_u32(answer.len() as u32).await.unwrap();
         stream.write_all(&answer).await.unwrap();
         *switch.connection.lock().unwrap() = Some(connection);
     }
 }
 
-async fn connect() -> (
-    Arc<ClientConnection<Unreliable, MockConnection>>,
-    Arc<Switch>,
-) {
+type UnreliableConnection = ClientConnection<Unreliable, MockConnection>;
+
+async fn connect() -> (Arc<UnreliableConnection>, Arc<Switch>) {
+    connect_with(true).await
+}
+
+async fn connect_with(verifies_server: bool) -> (Arc<UnreliableConnection>, Arc<Switch>) {
     let (inner, acceptor) = mock_transport_pair();
     let switch = Arc::new(Switch {
         up: AtomicBool::new(true),
+        refuses: AtomicBool::new(false),
+        genuine: AtomicBool::new(true),
         connection: Mutex::new(None),
     });
     tokio::spawn(serve(acceptor, switch.clone()));
     let transport = Unreliable {
         inner,
+        verifies_server,
         switch: switch.clone(),
     };
     let client = ClientConnection::new(transport, SECRET, None).await;
@@ -170,13 +199,72 @@ async fn a_new_network_ends_the_backoff() {
     assert!(start.elapsed() < Duration::from_secs(1));
 }
 
+#[tokio::test(start_paused = true)]
+async fn requests_do_not_wait_for_the_answer_to_the_secret() {
+    let (client, switch) = connect().await;
+    switch.off();
+    switch.on();
+
+    let start = Instant::now();
+    let (first, second) = tokio::join!(
+        client.open_early(somewhere()),
+        client.open_early(somewhere())
+    );
+    first.unwrap();
+    second.unwrap();
+    assert!(start.elapsed() < ANSWER_DELAY);
+    assert_eq!(client.metrics().snapshot().reconnect_attempts, 1);
+    assert_eq!(client.metrics().snapshot().reconnect_succeeded, 0);
+    tokio::time::sleep(2 * ANSWER_DELAY).await;
+    assert_eq!(client.metrics().snapshot().reconnect_succeeded, 1);
+}
+
+/// Without certificates, somebody else may have answered.
+#[tokio::test(start_paused = true)]
+async fn requests_wait_until_the_server_is_known() {
+    let (client, switch) = connect_with(false).await;
+    switch.off();
+    switch.on();
+    let start = Instant::now();
+    client.open_early(somewhere()).await.unwrap();
+    assert!(start.elapsed() >= ANSWER_DELAY);
+
+    switch.off();
+    switch.on();
+    switch.genuine.store(false, Ordering::Relaxed);
+    let error = client.open_early(somewhere()).await.map(drop).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_refuses_is_not_asked_all_the_time() {
+    let (client, switch) = connect().await;
+    switch.off();
+    switch.on();
+    switch.refuses.store(true, Ordering::Relaxed);
+
+    let ask = async {
+        loop {
+            let result = client.open_bidirectional(somewhere()).await;
+            result.map(drop).unwrap_err();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let minute = Duration::from_secs(60);
+    tokio::time::timeout(minute, ask).await.unwrap_err();
+    // 9 to 11, depending on the jitter.
+    let attempts = client.metrics().snapshot().reconnect_attempts;
+    assert!((5..12).contains(&attempts), "{attempts} attempts");
+}
+
 // --- With QUIC ---
 
 /// Runs a server on a runtime of its own.
-fn start_server(socket: &UdpSocket, pki: &PkiPaths, secret: Secret) -> Runtime {
+pub(crate) fn start_server(socket: &UdpSocket, pki: &PkiPaths, secret: Secret) -> Runtime {
     let mut config = QuicServerCfg::default();
     config.tls_cert_key_paths = Some((pki.server_cert.clone(), pki.server_key.clone()));
     config.alpn_protocols = vec![b"h3".to_vec()];
+    config.enable_zero_rtt = true;
     let socket = socket.try_clone().unwrap();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -194,20 +282,20 @@ fn start_server(socket: &UdpSocket, pki: &PkiPaths, secret: Secret) -> Runtime {
 }
 
 /// Ends a server without telling its clients, and waits until it is gone.
-async fn kill(server: Runtime) {
+pub(crate) async fn kill(server: Runtime) {
     tokio::task::spawn_blocking(move || drop(server))
         .await
         .unwrap();
 }
 
-fn client_config(server: SocketAddr, pki: &PkiPaths) -> QuicClientCfg {
+pub(crate) fn client_config(server: SocketAddr, pki: &PkiPaths) -> QuicClientCfg {
     let mut config = QuicClientCfg::new(server, "localhost".to_string());
     config.alpn_protocols = vec![b"h3".to_vec()];
     config.root_ca_path = Some(pki.ca_cert.clone());
     config
 }
 
-async fn echo_server() -> Address {
+pub(crate) async fn echo_server() -> Address {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -253,7 +341,7 @@ async fn a_restarted_server_is_noticed_at_once() {
     let start = Instant::now();
     echo(&client, &target).await.unwrap();
     assert!(start.elapsed() < Duration::from_secs(5));
-    assert_eq!(client.metrics().snapshot().reconnect_succeeded, 1);
+    assert_eq!(client.metrics().snapshot().reconnect_attempts, 1);
     kill(server).await;
 }
 
@@ -295,7 +383,10 @@ async fn a_wrong_secret_is_explained() {
     let start = Instant::now();
     let error = Client::new(transport, [8; 32], None).await.map(drop);
     let error = error.unwrap_err().to_string();
-    assert!(error.contains("check that the secret"), "{error}");
+    assert!(
+        error.contains("check that both sides have the same secret"),
+        "{error}"
+    );
     // As long as for every other mistake
     assert!(start.elapsed() >= Duration::from_millis(100));
     kill(server).await;

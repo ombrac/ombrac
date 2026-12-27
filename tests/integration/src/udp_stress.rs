@@ -101,15 +101,10 @@ mod tests {
         Ok(())
     }
 
-    /// A 2000-byte payload (larger than the 1500-byte mock MTU minus overhead)
-    /// must be fragmented, tunneled, and reassembled back to the original bytes.
-    ///
-    /// MockConnection reports max_datagram_size = Some(1500).
-    /// fragmented_overhead() = 277 bytes, so usable payload per fragment = 1223 bytes.
-    /// 2000 bytes therefore requires 2 fragments.
+    /// A transport that takes more than it says gets large packets in one piece.
     #[tokio::test]
     #[ntest::timeout(30000)]
-    async fn test_udp_large_fragmented_roundtrip() -> io::Result<()> {
+    async fn test_udp_large_roundtrip() -> io::Result<()> {
         let (client, _shutdown_tx, _) = setup_test_env().await;
 
         let echo_server = UdpSocket::bind("127.0.0.1:0").await?;
@@ -136,7 +131,7 @@ mod tests {
         assert_eq!(
             received.as_ref(),
             large_payload.as_slice(),
-            "reassembled payload must match original"
+            "payload must match original"
         );
         assert_eq!(from_addr.to_string(), echo_addr.to_string());
 

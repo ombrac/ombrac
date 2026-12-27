@@ -167,11 +167,10 @@ where
     }
 }
 
-/// Sends a UDP datagram without fragmentation.
+/// Sends a UDP packet to the server.
 ///
-/// The packet is sent as-is, allowing the application layer (e.g., QUIC)
-/// to handle MTU discovery and packet sizing. This ensures proper PMTUD
-/// behavior and optimal performance.
+/// Fails with [`io::ErrorKind::InvalidInput`] if it is too large, see
+/// [`UdpPacket::encode_datagrams`].
 pub(crate) async fn send_datagram<T, C>(
     connection: &ClientConnection<T, C>,
     session_id: u64,
@@ -182,19 +181,18 @@ where
     T: Initiator<Connection = C>,
     C: Connection,
 {
-    let packet = UdpPacket::Unfragmented {
-        session_id,
-        address: dest_addr,
-        data,
-    };
-    let encoded = packet.encode()?;
     connection
         .with_retry(|conn| {
-            let data_for_attempt = encoded.clone();
-            async move { conn.send_datagram(data_for_attempt).await }
+            let (address, data) = (dest_addr.clone(), data.clone());
+            async move {
+                let max_size = conn.max_datagram_size();
+                for datagram in UdpPacket::encode_datagrams(session_id, address, data, max_size)? {
+                    conn.send_datagram(datagram).await?;
+                }
+                Ok(())
+            }
         })
-        .await?;
-    Ok(())
+        .await
 }
 
 /// Represents a virtual UDP session over the tunnel.

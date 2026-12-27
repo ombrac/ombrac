@@ -11,13 +11,17 @@ use ombrac::metrics::Metrics;
 use ombrac::protocol::{ConnectErrorKind, ServerConnectResponse};
 use ombrac_transport::Stream;
 
+use super::early::{Early, Half};
+
 /// A stream through the tunnel to a destination
 ///
 /// The server first says whether it reached the destination. If it did not,
 /// reading fails with the reason. Writing does not wait for that, so data that
-/// is written right away arrives together with the request.
+/// is written right away arrives together with the request. If it was sent with
+/// 0-RTT and the server does not accept that, it is sent again.
 pub struct TunnelStream<S> {
     stream: S,
+    early: Early<S>,
     /// Until the response of the server has arrived
     response: Option<MessageReader>,
     metrics: Metrics,
@@ -25,9 +29,10 @@ pub struct TunnelStream<S> {
 
 impl<S: Stream> TunnelStream<S> {
     /// Wraps a stream on which the server was just asked to connect.
-    pub(super) fn new(stream: S, metrics: Metrics) -> Self {
+    pub(super) fn new(stream: S, early: Early<S>, metrics: Metrics) -> Self {
         Self {
             stream,
+            early,
             response: Some(MessageReader::default()),
             metrics,
         }
@@ -46,17 +51,26 @@ impl<S: Stream> TunnelStream<S> {
         let Some(reader) = &mut self.response else {
             return Poll::Ready(Ok(()));
         };
-        let result = match ready!(reader.poll_read(cx, &mut self.stream)) {
-            Ok(ServerMessage::ConnectResponse(ServerConnectResponse::Ok)) => Ok(()),
-            Ok(ServerMessage::ConnectResponse(ServerConnectResponse::Err { kind, message })) => {
-                Err(io::Error::new(error_kind(kind), message))
+        let result = loop {
+            let ready = self.early.poll_ready(cx, Half::Read, &mut self.stream);
+            if let Err(e) = ready!(ready) {
+                break Err(e);
             }
-            Err(e) => Err(e),
+            match ready!(reader.poll_read(cx, &mut self.stream)) {
+                Ok(ServerMessage::ConnectResponse(ServerConnectResponse::Ok)) => break Ok(()),
+                Ok(ServerMessage::ConnectResponse(ServerConnectResponse::Err {
+                    kind,
+                    message,
+                })) => break Err(io::Error::new(error_kind(kind), message)),
+                Err(_) if self.early.send_again() => {}
+                Err(e) => break Err(e),
+            }
         };
         let counters = self.metrics.counters();
         match result {
             Ok(()) => {
                 self.response = None;
+                self.early = Early::Done;
                 counters.streams_opened.fetch_add(1, Ordering::Relaxed);
             }
             Err(_) => {
@@ -64,6 +78,22 @@ impl<S: Stream> TunnelStream<S> {
             }
         }
         Poll::Ready(result)
+    }
+
+    /// Does something with the sending half. If that fails because the server has
+    /// rejected what was sent so far, does it again on the new stream.
+    fn poll_early<R>(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut step: impl FnMut(&mut S, &mut Context<'_>) -> Poll<io::Result<R>>,
+    ) -> Poll<io::Result<R>> {
+        loop {
+            ready!(self.early.poll_ready(cx, Half::Write, &mut self.stream))?;
+            match ready!(step(&mut self.stream, cx)) {
+                Err(_) if self.early.send_again() => {}
+                result => return Poll::Ready(result),
+            }
+        }
     }
 }
 
@@ -88,10 +118,18 @@ impl<S: Stream> Stream for TunnelStream<S> {
     }
 
     fn poll_write_piece(&mut self, cx: &mut Context<'_>, data: &mut Bytes) -> Poll<io::Result<()>> {
-        self.stream.poll_write_piece(cx, data)
+        if self.early.is_done() {
+            return self.stream.poll_write_piece(cx, data);
+        }
+        let mut sent = data.clone();
+        ready!(self.poll_early(cx, |stream, cx| stream.poll_write_piece(cx, data)))?;
+        sent.truncate(sent.len() - data.len());
+        self.early.sent(sent);
+        Poll::Ready(Ok(()))
     }
 
     fn abort(&mut self) {
+        self.early = Early::Done;
         self.stream.abort();
     }
 }
@@ -113,14 +151,22 @@ impl<S: Stream> AsyncWrite for TunnelStream<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
+        if self.early.is_done() {
+            return Pin::new(&mut self.stream).poll_write(cx, buf);
+        }
+        let written =
+            ready!(self.poll_early(cx, |stream, cx| Pin::new(stream).poll_write(cx, buf)))?;
+        self.early.sent(Bytes::copy_from_slice(&buf[..written]));
+        Poll::Ready(Ok(written))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
+        self.poll_early(cx, |stream, cx| Pin::new(stream).poll_flush(cx))
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
+        ready!(self.poll_early(cx, |stream, cx| Pin::new(stream).poll_shutdown(cx)))?;
+        self.early.completed();
+        Poll::Ready(Ok(()))
     }
 }

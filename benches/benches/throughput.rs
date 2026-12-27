@@ -7,8 +7,8 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 
 fn bench_encode_client_hello(c: &mut Criterion) {
     let msg = ClientHello {
-        version: 1,
-        secret: [0xab; 32],
+        version: 2,
+        proof: [0xab; 32],
         options: Bytes::new(),
     };
 

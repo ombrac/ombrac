@@ -65,7 +65,7 @@ pub struct CliTransportConfig {
     #[clap(long, help_heading = "Transport", value_name = "FILE")]
     pub tls_key: Option<PathBuf>,
 
-    /// Enable 0-RTT for faster connection establishment
+    /// Accept requests together with the handshake when a client reconnects (0-RTT) [default: true]
     #[clap(long, help_heading = "Transport", value_name = "BOOL")]
     pub zero_rtt: Option<bool>,
 

@@ -26,7 +26,7 @@ Options:
 | `--tls-cert <FILE>` | Server TLS certificate (PEM) | |
 | `--tls-key <FILE>` | Server TLS private key (PEM) | |
 | `--ca-cert <FILE>` | CA certificate for mTLS client verification | |
-| `--zero-rtt <BOOL>` | Enable 0-RTT fast reconnect | `false` |
+| `--zero-rtt <BOOL>` | Send requests together with the handshake when reconnecting | `true` |
 | `--alpn-protocols <STR>` | ALPN protocols, separated by commas | `h3` |
 | `--congestion <ALG>` | Congestion algorithm: `bbr`, `cubic`, `newreno` | `bbr` |
 | `--cwnd-init <BYTES>` | Initial congestion window size | |
@@ -86,10 +86,10 @@ Options:
 | `--bind <ADDR>` | Local address to bind the QUIC transport | |
 | `--server-name <STR>` | TLS server name (derived from `--server` if omitted) | |
 | `--tls-mode <MODE>` | TLS mode: `tls`, `m-tls`, `insecure` | `tls` |
-| `--ca-cert <FILE>` | CA certificate; uses system roots if omitted | |
+| `--ca-cert <FILE>` | CA certificate; uses the built-in list of public CAs if omitted | |
 | `--client-cert <FILE>` | Client certificate for mTLS | |
 | `--client-key <FILE>` | Client private key for mTLS | |
-| `--zero-rtt <BOOL>` | Enable 0-RTT fast reconnect | `false` |
+| `--zero-rtt <BOOL>` | Send requests together with the handshake when reconnecting | `true` |
 | `--alpn-protocols <STR>` | ALPN protocols, separated by commas | `h3` |
 | `--congestion <ALG>` | Congestion algorithm: `bbr`, `cubic`, `newreno` | `bbr` |
 | `--cwnd-init <BYTES>` | Initial congestion window size | |
