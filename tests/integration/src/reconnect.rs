@@ -243,12 +243,16 @@ async fn a_server_that_refuses_is_not_asked_all_the_time() {
     switch.on();
     switch.refuses.store(true, Ordering::Relaxed);
 
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(60) {
-        let result = client.open_bidirectional(somewhere()).await;
-        result.map(drop).unwrap_err();
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let ask = async {
+        loop {
+            let result = client.open_bidirectional(somewhere()).await;
+            result.map(drop).unwrap_err();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let minute = Duration::from_secs(60);
+    tokio::time::timeout(minute, ask).await.unwrap_err();
+    // 9 to 11, depending on the jitter.
     let attempts = client.metrics().snapshot().reconnect_attempts;
     assert!((5..12).contains(&attempts), "{attempts} attempts");
 }
