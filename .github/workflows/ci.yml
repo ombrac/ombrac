@@ -9,8 +9,19 @@ on:
   pull_request:
     branches: [ "main" ]
 
+# A new push to a pull request replaces the run of the previous one
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+# GitHub keeps 10 GB of caches for the repository and then drops the ones that
+# were not used for the longest time. One run fills most of that, so only main
+# saves caches. Pull requests read those. What a pull request would save, no
+# other branch could read.
 env:
   CARGO_TERM_COLOR: always
+  # Debug info of the dependencies takes a third of the cache of a debug build
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
   build:
@@ -71,6 +82,7 @@ jobs:
         uses: Swatinem/rust-cache@master
         with:
           key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install dependencies for Windows
         if: startsWith(matrix.os, 'windows')
@@ -166,6 +178,7 @@ jobs:
         uses: Swatinem/rust-cache@master
         with:
           key: ios
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install dependencies
         run: |
@@ -199,6 +212,7 @@ jobs:
         uses: Swatinem/rust-cache@master
         with:
           key: android
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install dependencies
         run: |
@@ -223,19 +237,9 @@ jobs:
         include:
           - arch: amd64
             os: ubuntu-latest
-            target: ombrac-server
-
-          - arch: amd64
-            os: ubuntu-latest
-            target: ombrac-client
 
           - arch: arm64
             os: ubuntu-24.04-arm
-            target: ombrac-server
-
-          - arch: arm64
-            os: ubuntu-24.04-arm
-            target: ombrac-client
 
     steps:
       - name: Checkout repository
@@ -244,24 +248,40 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@master
 
-      - name: Build Docker image
+      # Compiles both binaries. Release builds read this cache as well
+      - name: Build server image
         uses: docker/build-push-action@master
         with:
           context: .
           file: ./Dockerfile
-          target: ${{ matrix.target }}
+          target: ombrac-server
           platforms: linux/${{ matrix.arch }}
           push: false
           load: true
-          tags: ${{ matrix.target }}:test-${{ matrix.arch }}
+          tags: ombrac-server:test-${{ matrix.arch }}
           build-args: TARGETARCH=${{ matrix.arch }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,mode=max,scope=docker-{0}', matrix.arch) || '' }}
 
-      - name: Test Docker image
+      - name: Build client image
+        uses: docker/build-push-action@master
+        with:
+          context: .
+          file: ./Dockerfile
+          target: ombrac-client
+          platforms: linux/${{ matrix.arch }}
+          push: false
+          load: true
+          tags: ombrac-client:test-${{ matrix.arch }}
+          build-args: TARGETARCH=${{ matrix.arch }}
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+
+      - name: Test Docker images
         run: |
-          docker run --rm ${{ matrix.target }}:test-${{ matrix.arch }} --version
-          docker run --rm ${{ matrix.target }}:test-${{ matrix.arch }} --help
+          for binary in ombrac-server ombrac-client; do
+            docker run --rm $binary:test-${{ matrix.arch }} --version
+            docker run --rm $binary:test-${{ matrix.arch }} --help
+          done
 
 
   dry-publish:
@@ -284,6 +304,7 @@ jobs:
         uses: Swatinem/rust-cache@master
         with:
           key: dry-publish
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Dry-run publish
         run: cargo publish --dry-run --workspace
