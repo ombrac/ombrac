@@ -18,8 +18,6 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::codec::Framed;
 use tokio_util::sync::CancellationToken;
-#[cfg(feature = "tracing")]
-use tracing::Instrument;
 
 use ombrac::auth::{self, Binding};
 use ombrac::codec;
@@ -36,6 +34,16 @@ const MAX_REFUSALS: usize = 32;
 
 /// How long a client may take to receive why it was refused.
 const REFUSAL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Spawns a task whose logs belong to the same connection as those of this one.
+fn spawn_in_current_span<F>(task: F) -> JoinHandle<F::Output>
+where
+    F: Future<Output: Send> + Send + 'static,
+{
+    #[cfg(feature = "tracing")]
+    let task = tracing::Instrument::in_current_span(task);
+    tokio::spawn(task)
+}
 
 /// Processes a single client connection, handling authentication and tunnel management.
 ///
@@ -303,13 +311,7 @@ impl<C: Connection> ClientConnectionProcessor<C> {
             self.metrics.clone(),
             self.config.max_concurrent_streams(),
         );
-
-        #[cfg(not(feature = "tracing"))]
-        let handle = tokio::spawn(tunnel.accept_loop());
-        #[cfg(feature = "tracing")]
-        let handle = tokio::spawn(tunnel.accept_loop().in_current_span());
-
-        handle
+        spawn_in_current_span(tunnel.accept_loop())
     }
 
     #[cfg(feature = "datagram")]
@@ -324,13 +326,7 @@ impl<C: Connection> ClientConnectionProcessor<C> {
             self.metrics.clone(),
             self.config.max_concurrent_datagrams(),
         );
-
-        #[cfg(not(feature = "tracing"))]
-        let handle = tokio::spawn(tunnel.accept_loop());
-        #[cfg(feature = "tracing")]
-        let handle = tokio::spawn(tunnel.accept_loop().in_current_span());
-
-        handle
+        spawn_in_current_span(tunnel.accept_loop())
     }
 }
 
@@ -461,25 +457,13 @@ impl<T: Acceptor, A: Authenticator<T::Connection> + 'static> ConnectionAcceptor<
                         .counters()
                         .connections_accepted
                         .fetch_add(1, Ordering::Relaxed);
-                    #[cfg(not(feature = "tracing"))]
-                    tokio::spawn(Self::process_connection_with_permit(
+                    spawn_in_current_span(Self::process_connection_with_permit(
                         connection,
                         authenticator,
                         permit,
                         config,
                         metrics,
                     ));
-                    #[cfg(feature = "tracing")]
-                    tokio::spawn(
-                        Self::process_connection_with_permit(
-                            connection,
-                            authenticator,
-                            permit,
-                            config,
-                            metrics,
-                        )
-                        .in_current_span(),
-                    );
                 }
                 Err(_) => {
                     metrics
@@ -547,11 +531,11 @@ impl<T: Acceptor, A: Authenticator<T::Connection> + 'static> ConnectionAcceptor<
             tracing::Span::current().record("from", tracing::field::display(addr));
         }
 
-        let _result =
+        let result =
             ClientConnectionProcessor::handle(connection, authenticator.as_ref(), config, &metrics)
                 .await;
 
-        if _result.is_err() {
+        if result.is_err() {
             metrics
                 .counters()
                 .connections_auth_failed
@@ -559,7 +543,7 @@ impl<T: Acceptor, A: Authenticator<T::Connection> + 'static> ConnectionAcceptor<
         }
 
         #[cfg(feature = "tracing")]
-        match _result {
+        match result {
             Ok(_) => {
                 tracing::Span::current().record("reason", "ok");
                 tracing::info!("connection closed");

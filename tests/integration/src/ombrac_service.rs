@@ -201,16 +201,11 @@ mod tests {
         let echo_addr = echo_listener.local_addr()?;
 
         tokio::spawn(async move {
-            loop {
-                match echo_listener.accept().await {
-                    Ok((mut stream, _)) => {
-                        tokio::spawn(async move {
-                            let (mut reader, mut writer) = stream.split();
-                            let _ = tokio::io::copy(&mut reader, &mut writer).await;
-                        });
-                    }
-                    Err(_) => break,
-                }
+            while let Ok((mut stream, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let (mut reader, mut writer) = stream.split();
+                    let _ = tokio::io::copy(&mut reader, &mut writer).await;
+                });
             }
         });
 

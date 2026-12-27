@@ -25,6 +25,42 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+
+    env:
+      # Of the workspace, not of its dependencies
+      CARGO_BUILD_WARNINGS: deny
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@main
+
+      # New versions come with new lints. They should not fail pull requests that
+      # have nothing to do with them, so this one is updated by hand.
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: clippy, rustfmt
+
+      # Without a cache, as there is no room for another one
+      - name: Check format
+        run: cargo fmt --all --check
+
+      - name: Check for warnings
+        run: cargo clippy --workspace --all-targets --all-features
+
+      - name: Check for warnings without logs
+        run: |
+          cargo clippy -p ombrac-client -p ombrac-server --no-default-features
+          cargo clippy -p ombrac-client -p ombrac-server --no-default-features \
+            --features ombrac-client/endpoint-socks,ombrac-client/endpoint-http \
+            --features ombrac-client/datagram,ombrac-server/datagram
+
+      - name: Check documentation
+        run: cargo doc --workspace --no-deps --all-features
+
   build:
     strategy:
       fail-fast: false

@@ -38,6 +38,18 @@ cargo test -p tests-integration tcp_edge_cases
 cargo test --release
 ```
 
+### Lint
+
+CI fails on warnings of the workspace. `CARGO_BUILD_WARNINGS=deny` does the same here.
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features
+
+# Some code is only there for logs, so also check without them
+cargo clippy -p ombrac-client -p ombrac-server --no-default-features
+```
+
 ### Benchmark
 
 ```bash
@@ -62,7 +74,7 @@ ombrac-quic       (QUIC with rustls, derived from quinn)
 
 ombrac            (protocol messages, codec, UDP reassembly — used by client and server)
 
-ombrac-macros     (tracing no-op shims when `tracing` feature is off)
+ombrac-macros     (log macros, which do nothing when the `tracing` feature is off)
 ```
 
 ### `crates/ombrac`
@@ -113,7 +125,7 @@ Server library and binary. Key modules:
 ### Features
 
 Both `ombrac-client` and `ombrac-server` share the same feature structure:
-- `tracing` (default) — enables `tracing` crate; without it, `ombrac-macros` provides no-op macros
+- `tracing` (default) — enables `tracing` crate; without it, the macros of `ombrac-macros` do nothing. Their arguments still count as used, so variables that are only logged need no `_` prefix or `#[cfg]`
 - `datagram` — enables QUIC datagram-based UDP forwarding
 - `endpoint-socks`, `endpoint-http` — individual endpoint types (client only)
 - `binary` / `full` — composite features for binary builds and full library builds

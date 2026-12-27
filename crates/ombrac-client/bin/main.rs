@@ -56,7 +56,7 @@ async fn wait_for_shutdown_signal() -> io::Result<()> {
             _ = tokio::signal::ctrl_c() => {},
             _ = sigterm.recv() => {},
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(unix))]
     tokio::signal::ctrl_c().await

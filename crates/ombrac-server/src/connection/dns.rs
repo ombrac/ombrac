@@ -26,17 +26,13 @@ pub(crate) async fn get_dns_resolver() -> io::Result<&'static TokioResolver> {
     DNS_RESOLVER
         .get_or_try_init(|| async {
             let builder = TokioResolver::builder_tokio().map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("failed to create dns resolver from system config: {e}"),
-                )
+                io::Error::other(format!(
+                    "failed to create dns resolver from system config: {e}"
+                ))
             })?;
-            builder.build().map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("failed to build dns resolver: {e}"),
-                )
-            })
+            builder
+                .build()
+                .map_err(|e| io::Error::other(format!("failed to build dns resolver: {e}")))
         })
         .await
 }
@@ -44,6 +40,7 @@ pub(crate) async fn get_dns_resolver() -> io::Result<&'static TokioResolver> {
 /// Resolves a domain name to the socket address that should be tried first.
 ///
 /// See [`resolve_all`] for the order and the errors.
+#[cfg(any(feature = "datagram", test))]
 pub(crate) async fn resolve_domain(domain: &[u8], port: u16) -> io::Result<SocketAddr> {
     // Never empty when it succeeds.
     Ok(resolve_all(domain, port).await?[0])
@@ -101,8 +98,8 @@ async fn lookup(resolver: &TokioResolver, domain: &str, record: RecordType) -> V
                 _ => None,
             })
             .collect(),
-        Err(_e) => {
-            debug!("{} lookup for {} failed: {}", record, domain, _e);
+        Err(e) => {
+            debug!("{record} lookup for {domain} failed: {e}");
             Vec::new()
         }
     }
