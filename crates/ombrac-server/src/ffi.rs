@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use tokio::runtime::{Builder, Runtime};
 
 #[cfg(feature = "tracing")]
-use ombrac_macros::{error, info};
+use ombrac_macros::{error, info, warn};
 
 use crate::config::{ServiceConfig, load_from_json};
 #[cfg(feature = "tracing")]
@@ -112,18 +112,35 @@ pub unsafe extern "C" fn ombrac_server_service_startup(config_json: *const c_cha
         // Convert C string to owned Rust String immediately to avoid lifetime issues.
         let config_str = unsafe { c_str_to_string(config_json) };
 
+        // Held until the end, so that a running service is left alone.
+        let mut handle_guard = SERVICE_HANDLE.lock().unwrap_or_else(|e| e.into_inner());
+        if handle_guard.is_some() {
+            #[cfg(feature = "tracing")]
+            error!("Service is already running. Please shut down the existing service first.");
+            return -1;
+        }
+
         // Parse the JSON immediately to avoid holding references to the C string.
         let service_config: ServiceConfig = match load_from_json(&config_str) {
             Ok(cfg) => cfg,
             Err(e) => {
+                // The log level is part of what could not be read.
                 #[cfg(feature = "tracing")]
-                error!("Failed to parse config JSON: {}", e);
+                {
+                    crate::logging::init_for_ffi(&Default::default());
+                    error!("Failed to parse config JSON: {}", e);
+                }
                 return -1;
             }
         };
 
         #[cfg(feature = "tracing")]
-        crate::logging::init_for_ffi(&service_config.logging);
+        {
+            crate::logging::init_for_ffi(&service_config.logging);
+            for field in crate::config::json::unknown_fields(&config_str) {
+                warn!("unknown field '{field}' in the configuration is ignored");
+            }
+        }
 
         // Only drives the calls in this file. The server runs on threads of its own.
         let runtime = match Builder::new_current_thread().enable_all().build() {
@@ -149,13 +166,6 @@ pub unsafe extern "C" fn ombrac_server_service_startup(config_json: *const c_cha
                 return -1;
             }
         };
-
-        let mut handle_guard = SERVICE_HANDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if handle_guard.is_some() {
-            #[cfg(feature = "tracing")]
-            error!("Service is already running. Please shut down the existing service first.");
-            return -1;
-        }
 
         *handle_guard = Some(ServiceHandle {
             service: Some(service),
