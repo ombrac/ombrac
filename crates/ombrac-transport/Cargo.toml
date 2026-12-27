@@ -35,7 +35,7 @@ bytes = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "io-util", "macros", "net", "time"] }
 tokio-util = { workspace = true, features = ["io"] }
 thiserror = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
+serde = { workspace = true, features = ["derive", "std"] }
 async-channel = { workspace = true, features = ["std"] }
 auto_impl = { workspace = true }
 ombrac-quic = { workspace = true, optional = true }
