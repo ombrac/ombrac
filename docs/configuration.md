@@ -55,7 +55,7 @@ The price is that a failure arrives late. If the server cannot reach the destina
 
 This applies only to destinations given as a domain name. Applications that pass an IP address may be trying several addresses at once, and need to know which one answers, so they always wait for the server. To wait in every case, set `endpoint.fast_open` to `false`.
 
-Two endpoints have no choice, whatever this setting says. A plain HTTP request through the HTTP proxy is sent on at once, and gets a `503` answer if that fails. Applications behind the TUN device are connected to the client itself, so they always see a failure as a reset.
+A plain HTTP request through the HTTP proxy is always sent on at once, whatever this setting says, and gets a `503` answer if that fails.
 
 ## Reconnecting
 
@@ -179,14 +179,7 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
   "endpoint": {
     "socks": "127.0.0.1:1080",
     "http": "127.0.0.1:8080",
-    "fast_open": true,
-    "tun": {
-      "tun_ipv4": "198.19.0.1/24",
-      "tun_ipv6": "fd00::1/64",
-      "tun_mtu": 1500,
-      "fake_dns": "198.18.0.0/16",
-      "disable_udp_443": false
-    }
+    "fast_open": true
   },
   "transport": {
     "tls_mode": "tls",
@@ -217,11 +210,6 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
 | `socks` | string | Bind address for SOCKS5 proxy | |
 | `http` | string | Bind address for HTTP/HTTPS proxy | |
 | `fast_open` | bool | Don't wait for the server when the destination is a domain; see [Fast open](#fast-open) | `true` |
-| `tun.tun_ipv4` | string | IPv4 address/subnet for the TUN device (CIDR) | |
-| `tun.tun_ipv6` | string | IPv6 address/subnet for the TUN device (CIDR) | |
-| `tun.tun_mtu` | integer | MTU for the TUN device | `1500` |
-| `tun.fake_dns` | string | IPv4 pool for the built-in fake DNS server (CIDR) | `198.18.0.0/16` |
-| `tun.disable_udp_443` | bool | Disable UDP traffic to port 443 | `false` |
 
 **`transport`**
 

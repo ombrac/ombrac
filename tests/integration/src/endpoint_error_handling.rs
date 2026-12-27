@@ -102,46 +102,6 @@ mod tests {
         );
     }
 
-    /// Test TUN endpoint error handling
-    #[tokio::test]
-    #[ntest::timeout(30000)]
-    async fn test_tun_endpoint_connection_error() {
-        let (client, _shutdown_tx, _) = setup_test_env().await;
-
-        // For TUN endpoint, we test the client.open_bidirectional directly
-        // since TUN endpoint uses it internally
-
-        // Try to connect to unreachable address
-        let unreachable_addr: Address = "192.0.2.1:12345".try_into().unwrap();
-        let result = client.open_bidirectional(unreachable_addr).await;
-
-        // Should fail with connection error
-        assert!(
-            result.is_err(),
-            "TUN endpoint should propagate connection errors"
-        );
-
-        let err = match result {
-            Ok(_) => {
-                panic!("HTTP endpoint should propagate connection errors from open_bidirectional")
-            }
-            Err(e) => e,
-        };
-        // Error should be connection-related
-        assert!(
-            matches!(
-                err.kind(),
-                io::ErrorKind::ConnectionRefused
-                    | io::ErrorKind::TimedOut
-                    | io::ErrorKind::NetworkUnreachable
-                    | io::ErrorKind::HostUnreachable
-                    | io::ErrorKind::Other
-            ),
-            "Error should be connection-related, got: {:?}",
-            err.kind()
-        );
-    }
-
     /// Test that endpoints properly propagate errors to TCP clients
     ///
     /// This test verifies that the error propagation mechanism works correctly.

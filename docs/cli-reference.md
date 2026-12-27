@@ -72,12 +72,6 @@ Options:
 | `--socks <ADDR>` | Bind address for SOCKS5 proxy | |
 | `--http <ADDR>` | Bind address for HTTP/HTTPS proxy | |
 | `--fast-open <BOOL>` | Don't wait for the server when the destination is a domain | `true` |
-| `--tun-fd <FD>` | Use a pre-existing TUN device by file descriptor | |
-| `--tun-ipv4 <CIDR>` | IPv4 address/subnet for the TUN device | |
-| `--tun-ipv6 <CIDR>` | IPv6 address/subnet for the TUN device | |
-| `--tun-mtu <MTU>` | MTU for the TUN device | `1500` |
-| `--fake-dns <CIDR>` | IPv4 pool for the built-in fake DNS server | `198.18.0.0/16` |
-| `--disable-udp-443 <BOOL>` | Disable UDP traffic to port 443 | `false` |
 
 ### Transport
 

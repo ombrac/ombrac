@@ -30,7 +30,7 @@ How fast ombrac is next to Hysteria 2, TUIC and shadowsocks, and next to its las
 
 | Name | Version | Notes |
 |---|---|---|
-| ombrac | Commit `d2b7066`, and `7f6e8af` for TUN | Default settings, SOCKS5 |
+| ombrac | Commit `d2b7066` | Default settings, SOCKS5 |
 | ombrac v0.8.0 | `1f36702` | The last release. Differs from it only in the version number |
 | Hysteria 2 | 2.13.0 | No bandwidth set, so it uses BBR and not Brutal |
 | TUIC | sing-box 1.14.11 | With BBR. The default is Cubic, see below |
@@ -274,25 +274,13 @@ One download through the tunnel next to one ordinary TCP download, on a link wit
 - With a queue of 20 ms, it takes 87%. That is less than the other tunnels, but it still leaves little for ordinary traffic. BBR causes this and not the tunnel, as plain TCP with BBR does the same in the last row: Cubic slows down after each lost packet, and BBR does not.
 - Which flow gets ahead can change from run to run. One of the three runs of v0.8.0 next to BBR ended at 20% and the others at 70%. In trials before these runs, both versions of ombrac once took 87% next to Cubic with the long queue.
 
-## TUN
-
-The TUN endpoint runs a TCP/IP stack inside the client, which costs speed where CPU is the limit. The stack has a thread of its own next to the one of the connection. Median of 2 runs, in Mbit/s.
-
-| | LAN, one download | 16 downloads | One upload | Ocean, one download | 16 downloads | One upload |
-|---|--:|--:|--:|--:|--:|--:|
-| **ombrac, TUN** | 3,915 | 4,294 | 4,473 | 947 | 949 | 957 |
-| ombrac v0.8.0, TUN | 2,728 | 2,816 | 2,417 | 233 | 959 | 227 |
-| ombrac, SOCKS5 | 8,731 | 8,051 | 8,786 | 953 | 952 | 951 |
-
-With 16 downloads on the LAN, the client in TUN mode peaks at 44 MiB of memory.
-
 ## Limits of this report
 
 - **One VM with 4 cores.** An Intel Xeon at 2.10 GHz with Linux 6.18. LAN results show which tunnel needs the least CPU, not what separate machines would reach.
 - **Emulated links.** Loss is random and the rate is constant. Real networks lose packets in bursts and carry other traffic. Networks that slow down UDP on purpose would hurt every QUIC tunnel here, but not shadowsocks.
 - **Default settings.** Each tunnel can probably be made faster for a given network. In particular, Hysteria 2 has its own Brutal mode, which was not tested.
 - **One client.** How the tunnels cope with many clients at once was not measured.
-- **We wrote both ombrac and this benchmark.** The scripts and raw data are public so that others can check them. Three weaknesses that earlier runs showed were fixed before the final ones: many downloads at once on a LAN, the start of a download on *Mobile*, and TUN on a LAN.
+- **We wrote both ombrac and this benchmark.** The scripts and raw data are public so that others can check them. Two weaknesses that earlier runs showed were fixed before the final ones: many downloads at once on a LAN, and the start of a download on *Mobile*.
 
 ## Reproduce it
 
@@ -308,8 +296,6 @@ run --subjects $SUBJECTS --cases down-100 --scenarios lan,ocean --secs 6 --warmu
 run --subjects $SUBJECTS --cases latency-loaded,udp --secs 8
 run --subjects $SUBJECTS --cases share-cubic --scenarios home,home-shallow --secs 15 --warmup 10
 run --subjects $SUBJECTS --cases share-bbr --scenarios home --secs 15 --warmup 10
-# 2 rounds
-run --subjects ombrac-tun,ombrac-tun-base --cases down-1,down-16,up-1 --scenarios lan,ocean --secs 6 --warmup 4
 # 1 round
 run --subjects $SUBJECTS --cases latency --secs 8
 ```

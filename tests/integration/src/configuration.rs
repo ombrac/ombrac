@@ -78,10 +78,10 @@ fn misspelt_fields_are_found() {
         ombrac_server::config::json::unknown_fields(server),
         ["listn", "transport.idle_timout"]
     );
-    let client = r#"{ "secret": "k", "endpoint": { "tun": { "mtu": 1400 } } }"#;
+    let client = r#"{ "secret": "k", "endpoint": { "scoks": "127.0.0.1:1080" } }"#;
     assert_eq!(
         ombrac_client::config::json::unknown_fields(client),
-        ["endpoint.tun.mtu"]
+        ["endpoint.scoks"]
     );
 }
 

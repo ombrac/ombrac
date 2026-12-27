@@ -1,8 +1,6 @@
 pub mod config;
 pub mod connection;
-#[cfg(feature = "ffi")]
-pub mod ffi;
-#[cfg(feature = "tracing")]
+#[cfg(feature = "binary")]
 pub mod logging;
 pub mod service;
 

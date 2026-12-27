@@ -49,12 +49,6 @@ cargo bench -p benches
 sudo python3 benches/tunnel/run.py run --scenarios ocean --cases down-1 --repeats 3
 ```
 
-### iOS XCFramework
-
-```bash
-./scripts/build_xcframework_ombrac_client.sh
-```
-
 ## Architecture
 
 Ombrac is a TCP-over-QUIC tunnel. The workspace is organized into focused crates with clear dependency layers:
@@ -68,7 +62,6 @@ ombrac-quic       (QUIC with rustls, derived from quinn)
 
 ombrac            (protocol messages, codec, UDP reassembly — used by client and server)
 
-ombrac-netstack   (userspace TCP/UDP stack via smoltcp — used by TUN endpoint only)
 ombrac-macros     (tracing no-op shims when `tracing` feature is off)
 ```
 
@@ -88,7 +81,7 @@ Streams implement `Stream`, which reads and writes `Bytes` without copying them.
 The only current implementation is QUIC (`quic/` module) backed by `ombrac-quic` + `rustls` + `aws-lc-rs`.
 
 - `io.rs` — `relay()` passes data between a local connection and a tunnel stream, with half-close
-- `worker.rs` — `Worker`, a thread with its own single-threaded runtime. A connection and everything it relays stay on one worker, which is what makes a single connection fast: nothing waits for a lock or wakes another thread. The TCP/IP stack of the TUN endpoint has a worker of its own, as it takes more time than the tunnel
+- `worker.rs` — `Worker`, a thread with its own single-threaded runtime. A connection and everything it relays stay on one worker, which is what makes a single connection fast: nothing waits for a lock or wakes another thread.
 - `quic/server.rs` — `Listener::bind` opens one `SO_REUSEPORT` socket per worker (Linux and Android)
 - `quic/route.rs` — connection IDs name their worker, so packets reach it after a client has changed its address
 
@@ -108,9 +101,8 @@ Changes here affect throughput easily. Compare before and after with `benches/tu
 Client library and binary. Key modules:
 - `connection/` — `ClientConnection` handles authentication handshake (sends `ClientHello`, waits for `ServerAuthResponse` and checks the proof of the server), automatic reconnection with exponential backoff (1s–10s), and per-stream `ClientConnect` negotiation. `open_early()` returns before the server has answered, `open_bidirectional()` after. After a reconnect, requests are sent before the server has accepted the secret, unless the server was not verified by TLS
 - `client.rs` — `Client<T, C>` wraps `ClientConnection` and optionally a `UdpDispatcher` for datagram mode
-- `endpoint/` — SOCKS5, HTTP/HTTPS proxy, and TUN device endpoints that feed into `Client`
+- `endpoint/` — SOCKS5 and HTTP/HTTPS proxy endpoints that feed into `Client`
 - `service.rs` — `OmbracClient` high-level API that wires config → QUIC transport → `Client` → endpoints
-- `ffi.rs` / `logging/ffi.rs` — C FFI bindings (used for iOS/Android)
 
 ### `crates/ombrac-server`
 
@@ -118,17 +110,13 @@ Server library and binary. Key modules:
 - `connection/` — `ConnectionAcceptor` reads `ClientHello`, authenticates, then dispatches per-stream `ClientConnect` to TCP/UDP handlers
 - `service.rs` — `OmbracServer` high-level API
 
-### `crates/ombrac-netstack`
-
-Userspace network stack used only by the TUN endpoint. Wraps `smoltcp` to implement a virtual network interface (`device.rs`/`stack.rs`) that bridges TUN packets to Tokio async TCP/UDP sockets (`tcp.rs`, `udp.rs`).
-
 ### Features
 
 Both `ombrac-client` and `ombrac-server` share the same feature structure:
 - `tracing` (default) — enables `tracing` crate; without it, `ombrac-macros` provides no-op macros
 - `datagram` — enables QUIC datagram-based UDP forwarding
-- `endpoint-socks`, `endpoint-http`, `endpoint-tun` — individual endpoint types (client only)
-- `binary` / `full` / `ffi` — composite features for binary builds, full library builds, and FFI
+- `endpoint-socks`, `endpoint-http` — individual endpoint types (client only)
+- `binary` / `full` — composite features for binary builds and full library builds
 
 ### Protocol flow
 
@@ -142,7 +130,7 @@ The layout of the hello, the proof in it and the refusals must stay the same in 
 
 **Per-request (stream mode):**
 1. Client opens new bidirectional stream → sends `ClientMessage::Connect(address)`
-2. Client may send data right away. For TUN, plain HTTP and, with `fast_open`, for domains it does not wait for the answer
+2. Client may send data right away. For plain HTTP and, with `fast_open`, for domains it does not wait for the answer
 3. Server replies `ServerConnectResponse::Ok` or `Err{kind, message}`
 4. Stream becomes raw TCP proxy. Each direction ends on its own; a reset means that data is missing
 

@@ -29,10 +29,6 @@ pub struct EndpointConfig {
     #[cfg(any(feature = "endpoint-http", feature = "endpoint-socks"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fast_open: Option<bool>,
-
-    #[cfg(feature = "endpoint-tun")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tun: Option<TunConfig>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -146,49 +142,6 @@ impl Default for LoggingConfig {
     fn default() -> Self {
         Self {
             log_level: Some("INFO".to_string()),
-        }
-    }
-}
-
-#[cfg(feature = "endpoint-tun")]
-#[derive(Deserialize, Serialize, Debug, Clone)]
-pub struct TunConfig {
-    /// Use a pre-existing TUN device by providing its file descriptor.  
-    /// `tun_ipv4`, `tun_ipv6`, and `tun_mtu` will be ignored.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tun_fd: Option<i32>,
-
-    /// The IPv4 address and subnet for the TUN device, in CIDR notation (e.g., 198.19.0.1/24).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tun_ipv4: Option<String>,
-
-    /// The IPv6 address and subnet for the TUN device, in CIDR notation (e.g., fd00::1/64).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tun_ipv6: Option<String>,
-
-    /// The Maximum Transmission Unit (MTU) for the TUN device. [default: 1500]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tun_mtu: Option<u16>,
-
-    /// The IPv4 address pool for the built-in fake DNS server, in CIDR notation. [default: 198.18.0.0/16]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fake_dns: Option<String>,
-
-    /// Disable UDP traffic to port 443
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub disable_udp_443: Option<bool>,
-}
-
-#[cfg(feature = "endpoint-tun")]
-impl Default for TunConfig {
-    fn default() -> Self {
-        Self {
-            tun_fd: None,
-            tun_ipv4: None,
-            tun_ipv6: None,
-            tun_mtu: Some(1500),
-            fake_dns: Some("198.18.0.0/16".to_string()),
-            disable_udp_443: Some(false),
         }
     }
 }
@@ -314,25 +267,6 @@ impl ConfigBuilder {
             socks: _override_config.socks.or(_base.socks),
             #[cfg(any(feature = "endpoint-http", feature = "endpoint-socks"))]
             fast_open: _override_config.fast_open.or(_base.fast_open),
-            #[cfg(feature = "endpoint-tun")]
-            tun: Self::merge_tun(_base.tun, _override_config.tun),
-        }
-    }
-
-    #[cfg(feature = "endpoint-tun")]
-    fn merge_tun(base: Option<TunConfig>, override_config: Option<TunConfig>) -> Option<TunConfig> {
-        match (base, override_config) {
-            (None, None) => None,
-            (Some(base), None) => Some(base),
-            (None, Some(override_config)) => Some(override_config),
-            (Some(base), Some(override_config)) => Some(TunConfig {
-                tun_fd: override_config.tun_fd.or(base.tun_fd),
-                tun_ipv4: override_config.tun_ipv4.or(base.tun_ipv4),
-                tun_ipv6: override_config.tun_ipv6.or(base.tun_ipv6),
-                tun_mtu: override_config.tun_mtu.or(base.tun_mtu),
-                fake_dns: override_config.fake_dns.or(base.fake_dns),
-                disable_udp_443: override_config.disable_udp_443.or(base.disable_udp_443),
-            }),
         }
     }
 
