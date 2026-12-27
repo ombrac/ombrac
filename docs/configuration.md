@@ -8,15 +8,30 @@ Ombrac supports three TLS modes, controlled by `tls_mode`:
 
 | Mode | Description |
 |------|-------------|
-| `tls` | Standard TLS. The server requires `tls_cert` + `tls_key`. The client verifies the server certificate against system roots, or a custom CA via `ca_cert`. |
+| `tls` | Standard TLS. The server requires `tls_cert` + `tls_key`. The client verifies the server certificate against the public CAs that Mozilla trusts, or a custom CA via `ca_cert`. The list of public CAs is built into the program, so a CA that is only installed in the system has to be given as `ca_cert`. |
 | `m-tls` | Mutual TLS. Both sides present certificates. The server additionally requires `ca_cert` to verify clients; the client requires `client_cert` + `client_key`. |
-| `insecure` | Skips certificate verification entirely. For testing only — never use in production. |
+| `insecure` | Skips certificate verification. The client recognizes the server only by the [secret](#secret). For testing. |
 
 **Obtaining a certificate**
 
 Any publicly trusted certificate works (e.g. Let's Encrypt via `certbot` or `acme.sh`). Pass the resulting files as `tls_cert` (full chain PEM) and `tls_key` (private key PEM) on the server side.
 
 For self-signed or private CA setups, generate a CA and sign a server certificate with it, then distribute the CA certificate to clients via `ca_cert`. Tools like [`rcgen`](https://github.com/rustls/rcgen) or `openssl` can automate this.
+
+## Secret
+
+Client and server prove to each other that they know the same `secret`, and never send it. A proof is only valid for the connection that it was made for. If somebody answers in place of the server and passes on what the client says, both ends notice.
+
+With `tls` and `m-tls`, this comes on top of the certificates. With `insecure` it is all there is. Whoever answers in place of the server then gets a proof of the client, and can try out secrets on his own computer until one fits. Only a long and random secret withstands that, such as the output of `openssl rand -base64 32`.
+
+A client with a wrong secret gets no reason. The server closes the connection, as it does with anybody who does not speak its protocol, and writes the reason to its own log. A client that knows the secret is told what is wrong:
+
+| Message of the client | Meaning |
+|-----------------------|---------|
+| `the server closed the connection during authentication` | The secrets differ, or one side speaks version 1 of the protocol, which knows no reasons |
+| `the server speaks version … of the protocol` | One side has to be updated |
+| `the server has reached its limit of connections` | See `max_connections` of the server |
+| `this is not the server` | Whoever answered does not know the secret |
 
 ## Flow-control windows
 
@@ -50,6 +65,16 @@ A server that was restarted does not know its clients any more. It tells them so
 
 Servers that share a `tls_key` must not be reachable at the same address. Each of them would end the connections of the others.
 
+## 0-RTT
+
+A client that has lost its connection sends its next request together with the handshake, if it was connected to this server before. Otherwise it would first wait a round trip for the server to answer. On a link with 200 ms, a page opens 200 ms earlier after a phone has slept.
+
+A server that was restarted does not know the client any more, and does not accept such a request. The client then connects again and sends it a second time. Applications only notice that it takes a round trip longer than without 0-RTT.
+
+The server accepts such a request only once, so a recording of it is worth nothing. There is one exception: somebody who controls the network can hold back the packets of the client and send a copy first. The server then gets the first data of a connection from the copy, and once more from the client. HTTPS and everything else with its own encryption is not affected, but an unencrypted HTTP request could be carried out twice. To rule that out, set `transport.zero_rtt` to `false` on either side.
+
+The client uses 0-RTT only if it verifies the certificate of the server, so not with `insecure`.
+
 ## Workers
 
 The server runs one thread per CPU, and each connection stays on one of them. The threads have a UDP socket each, all on the same port, and the system spreads the clients over them. A single client therefore uses at most one CPU on the server, or a little more with the work of the system. Only Linux and Android can share a port like this. On other systems there is one thread for all clients.
@@ -58,7 +83,9 @@ Use `transport.workers` to leave CPUs to other programs.
 
 ## UDP packet size
 
-A UDP packet travels in a single QUIC packet, so it has to fit into one. Larger ones are dropped, as in a network with a smaller MTU, and the application is expected to send less at a time. On a link with the usual MTU of 1500 bytes there is room for about 1350 bytes. On links with a smaller MTU there is less, and QUIC inside the tunnel, which needs 1200 bytes, may not work. Browsers then use TCP.
+UDP packets with up to 1280 bytes of data always get through. That is enough for QUIC inside the tunnel, which browsers use for HTTP/3, and for DNS. If the link has too small an MTU for them, they are split into two.
+
+Larger ones have to fit into a single QUIC packet. On a link with the usual MTU of 1500 bytes there is room for about 1350 bytes. What does not fit is dropped, as in a network with a smaller MTU, and the application is expected to send less at a time.
 
 ## UDP receive buffer
 
@@ -82,7 +109,7 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
     "tls_mode": "tls",
     "tls_cert": "fullchain.pem",
     "tls_key": "privkey.pem",
-    "zero_rtt": false,
+    "zero_rtt": true,
     "congestion": "bbr",
     "idle_timeout": 30000,
     "keep_alive": 8000,
@@ -102,7 +129,7 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
 
 | Field | Type | Description | Default |
 |-------|------|-------------|---------|
-| `secret` | string | Shared secret for authentication | *(required)* |
+| `secret` | string | Shared secret for authentication; see [Secret](#secret) | *(required)* |
 | `listen` | string | Address the server binds to | *(required)* |
 
 **`transport`**
@@ -113,7 +140,7 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
 | `tls_cert` | string | Server TLS certificate path (PEM) | |
 | `tls_key` | string | Server TLS private key path (PEM) | |
 | `ca_cert` | string | CA certificate for mTLS client verification | |
-| `zero_rtt` | bool | Enable 0-RTT fast reconnect | `false` |
+| `zero_rtt` | bool | Send requests together with the handshake when reconnecting; see [0-RTT](#0-rtt) | `true` |
 | `alpn_protocols` | string or list | ALPN protocols, such as `"h3"` or `["h3", "h2"]` | `h3` |
 | `congestion` | string | `bbr`, `cubic`, or `newreno` | `bbr` |
 | `cwnd_init` | integer | Initial congestion window (bytes) | |
@@ -157,7 +184,7 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
   "transport": {
     "tls_mode": "tls",
     "ca_cert": "ca.pem",
-    "zero_rtt": false,
+    "zero_rtt": true,
     "congestion": "bbr",
     "idle_timeout": 30000,
     "keep_alive": 8000
@@ -172,7 +199,7 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
 
 | Field | Type | Description | Default |
 |-------|------|-------------|---------|
-| `secret` | string | Shared secret for authentication | *(required)* |
+| `secret` | string | Shared secret for authentication; see [Secret](#secret) | *(required)* |
 | `server` | string | Server address to connect to | *(required)* |
 | `auth_option` | string | Extended authentication parameter | |
 
@@ -189,12 +216,12 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
 | Field | Type | Description | Default |
 |-------|------|-------------|---------|
 | `tls_mode` | string | `tls`, `m-tls`, or `insecure` | `tls` |
-| `ca_cert` | string | CA certificate path; uses system roots if omitted | |
+| `ca_cert` | string | CA certificate path; uses the built-in list of public CAs if omitted | |
 | `client_cert` | string | Client certificate path for mTLS | |
 | `client_key` | string | Client private key path for mTLS | |
 | `server_name` | string | TLS server name override | *(derived from `server`)* |
 | `bind` | string | Local address to bind the QUIC transport | |
-| `zero_rtt` | bool | Enable 0-RTT fast reconnect | `false` |
+| `zero_rtt` | bool | Send requests together with the handshake when reconnecting; see [0-RTT](#0-rtt) | `true` |
 | `alpn_protocols` | string or list | ALPN protocols, such as `"h3"` or `["h3", "h2"]` | `h3` |
 | `congestion` | string | `bbr`, `cubic`, or `newreno` | `bbr` |
 | `cwnd_init` | integer | Initial congestion window (bytes) | |

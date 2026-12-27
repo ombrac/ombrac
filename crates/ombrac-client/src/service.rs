@@ -130,7 +130,7 @@ impl OmbracClient {
 
         info!("binding udp socket to {}", transport.local_addr()?);
 
-        let secret = *blake3::hash(config.secret.as_bytes()).as_bytes();
+        let secret = ombrac::auth::derive_secret(&config.secret);
         let client = Arc::new(
             Client::new(
                 transport,
@@ -362,7 +362,7 @@ async fn quic_client_from_config(config: &ServiceConfig) -> io::Result<QuicClien
         quic_config.resolver = Some(server_resolver(config));
     }
 
-    quic_config.enable_zero_rtt = transport_cfg.zero_rtt.unwrap_or(false);
+    quic_config.enable_zero_rtt = transport_cfg.zero_rtt.unwrap_or(true);
     if let Some(protocols) = &transport_cfg.alpn_protocols {
         quic_config.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
     }
@@ -397,9 +397,9 @@ async fn quic_client_from_config(config: &ServiceConfig) -> io::Result<QuicClien
         TlsMode::Insecure => {
             warn!("================================================================");
             warn!("TLS IS IN INSECURE MODE — SERVER CERTIFICATE VERIFICATION DISABLED.");
-            warn!("Traffic is encrypted, but the server identity is NOT validated.");
-            warn!("An attacker on the network path can impersonate the server.");
-            warn!("Use this mode only for local development and CI.");
+            warn!("Only the secret shows whether this is the right server. Somebody");
+            warn!("who answers in its place can try to guess the secret, so it has");
+            warn!("to be long and random. Use certificates outside of tests.");
             warn!("================================================================");
             quic_config.skip_server_verification = true;
         }

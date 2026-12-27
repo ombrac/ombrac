@@ -1590,6 +1590,7 @@ name = "ombrac"
 version = "0.8.0"
 dependencies = [
  "bincode",
+ "blake3",
  "bytes",
  "moka",
  "serde",
@@ -1603,7 +1604,6 @@ version = "0.8.0"
 dependencies = [
  "arc-swap",
  "bincode",
- "blake3",
  "bytes",
  "clap",
  "dashmap",
@@ -1667,7 +1667,6 @@ name = "ombrac-server"
 version = "0.8.0"
 dependencies = [
  "bincode",
- "blake3",
  "bytes",
  "clap",
  "futures",
@@ -2393,7 +2392,6 @@ checksum = "7b2093cf4c8eb1e67749a6762251bc9cd836b6fc171623bd0a9d324d37af2417"
 name = "tests-integration"
 version = "0.8.0"
 dependencies = [
- "blake3",
  "bytes",
  "curl",
  "ntest",

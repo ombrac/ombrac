@@ -3,6 +3,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -48,6 +49,7 @@ impl AsyncWrite for MockStream {
 pub struct MockConnection {
     id: usize,
     remote_addr: SocketAddr,
+    binding: [u8; 32],
     bidi_tx: mpsc::Sender<MockStream>,
     bidi_rx: Arc<Mutex<mpsc::Receiver<MockStream>>>,
     datagram_tx: mpsc::Sender<Bytes>,
@@ -65,9 +67,11 @@ impl Connection for MockConnection {
         Ok(self.remote_addr)
     }
 
+    fn binding(&self) -> io::Result<[u8; 32]> {
+        Ok(self.binding)
+    }
+
     fn max_datagram_size(&self) -> Option<usize> {
-        // Use a reasonable MTU size that allows for fragmentation testing
-        // This should be larger than the fragmented_overhead() (~277 bytes)
         Some(1500)
     }
 
@@ -129,9 +133,14 @@ fn create_connection_pair(
     let (c2s_dgram_tx, c2s_dgram_rx) = mpsc::channel(128);
     let (s2c_dgram_tx, s2c_dgram_rx) = mpsc::channel(128);
 
+    static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
+    let mut binding = [0; 32];
+    binding[..8].copy_from_slice(&CONNECTIONS.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+
     let client_conn = MockConnection {
         id: 1,
         remote_addr: server_addr,
+        binding,
         bidi_tx: c2s_bidi_tx,
         bidi_rx: Arc::new(Mutex::new(s2c_bidi_rx)),
         datagram_tx: c2s_dgram_tx,
@@ -141,6 +150,7 @@ fn create_connection_pair(
     let server_conn = MockConnection {
         id: 1,
         remote_addr: client_addr,
+        binding,
         bidi_tx: s2c_bidi_tx,
         bidi_rx: Arc::new(Mutex::new(c2s_bidi_rx)),
         datagram_tx: s2c_dgram_tx,

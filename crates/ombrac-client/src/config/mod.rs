@@ -58,7 +58,7 @@ pub struct TransportConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_key: Option<PathBuf>,
 
-    /// Enable 0-RTT for faster connection establishment
+    /// Send requests together with the handshake when reconnecting (0-RTT) [default: true]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zero_rtt: Option<bool>,
 
@@ -114,7 +114,7 @@ impl Default for TransportConfig {
             ca_cert: None,
             client_cert: None,
             client_key: None,
-            zero_rtt: Some(false),
+            zero_rtt: Some(true),
             alpn_protocols: Some(vec!["h3".into()]),
             congestion: Some(Congestion::Bbr),
             cwnd_init: None,
@@ -411,7 +411,7 @@ mod tests {
         assert_eq!(cfg.transport.idle_timeout, Some(30000));
         assert_eq!(cfg.transport.keep_alive, Some(8000));
         assert_eq!(cfg.transport.max_streams, Some(100));
-        assert_eq!(cfg.transport.zero_rtt, Some(false));
+        assert_eq!(cfg.transport.zero_rtt, Some(true));
         assert_eq!(cfg.transport.stream_receive_window, Some(64 * 1024 * 1024));
         assert_eq!(cfg.transport.receive_window, None);
         assert_eq!(cfg.transport.send_window, Some(64 * 1024 * 1024));
@@ -447,7 +447,7 @@ mod tests {
                 "idle_timeout": 60000,
                 "keep_alive": 4000,
                 "max_streams": 200,
-                "zero_rtt": true
+                "zero_rtt": false
             }
         }"#;
         let cfg = load_from_json(json).unwrap();
@@ -455,7 +455,7 @@ mod tests {
         assert_eq!(cfg.transport.idle_timeout, Some(60000));
         assert_eq!(cfg.transport.keep_alive, Some(4000));
         assert_eq!(cfg.transport.max_streams, Some(200));
-        assert_eq!(cfg.transport.zero_rtt, Some(true));
+        assert_eq!(cfg.transport.zero_rtt, Some(false));
     }
 
     #[test]
