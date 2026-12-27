@@ -297,9 +297,9 @@ fn quic_config(config: &ServiceConfig) -> Result<QuicConfig> {
         TlsMode::Insecure => {
             warn!("================================================================");
             warn!("TLS IS IN INSECURE MODE — self-signed certificates will be used.");
-            warn!("This bypasses any meaningful authentication of the SERVER and");
-            warn!("is intended for local development and CI only. DO NOT use this");
-            warn!("mode on a network you don't control.");
+            warn!("Only the secret shows clients whether this is the right server.");
+            warn!("Somebody who answers in its place can try to guess the secret, so");
+            warn!("it has to be long and random. Use certificates outside of tests.");
             warn!("================================================================");
             quic_config.enable_self_signed = true;
         }

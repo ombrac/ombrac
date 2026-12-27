@@ -1,6 +1,7 @@
 //! A network between clients and a server that does what a test needs.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,13 +45,16 @@ impl Network {
                 }
                 let packet = &packet[..len];
                 self.recorded.lock().unwrap().push(packet.to_vec());
-                if !clients.contains_key(&client) {
-                    let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                    let back = Arc::new(back);
-                    clients.insert(client, back.clone());
-                    tokio::spawn(self.clone().pass_back(back, front.clone(), client));
-                }
-                let _ = clients[&client].send_to(packet, server).await;
+                let back = match clients.entry(client) {
+                    Entry::Occupied(back) => back.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                        let back = entry.insert(Arc::new(back));
+                        tokio::spawn(self.clone().pass_back(back.clone(), front.clone(), client));
+                        back
+                    }
+                };
+                let _ = back.send_to(packet, server).await;
             }
         });
         addr

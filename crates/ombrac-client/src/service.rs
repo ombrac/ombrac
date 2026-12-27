@@ -558,9 +558,9 @@ async fn quic_client_from_config(config: &ServiceConfig) -> io::Result<QuicClien
         TlsMode::Insecure => {
             warn!("================================================================");
             warn!("TLS IS IN INSECURE MODE — SERVER CERTIFICATE VERIFICATION DISABLED.");
-            warn!("Traffic is encrypted, but the server identity is NOT validated.");
-            warn!("An attacker on the network path can impersonate the server.");
-            warn!("Use this mode only for local development and CI.");
+            warn!("Only the secret shows whether this is the right server. Somebody");
+            warn!("who answers in its place can try to guess the secret, so it has");
+            warn!("to be long and random. Use certificates outside of tests.");
             warn!("================================================================");
             quic_config.skip_server_verification = true;
         }

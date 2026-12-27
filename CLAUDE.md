@@ -74,7 +74,7 @@ ombrac-macros     (tracing no-op shims when `tracing` feature is off)
 
 ### `crates/ombrac`
 
-Protocol layer: defines the wire format (`protocol.rs`) with `ClientHello`, `ClientConnect`, `ServerConnectResponse`, `UdpPacket`, and `Address`. Messages are serialized with `bincode` and framed with length-delimited codec (`codec.rs`). UDP fragmentation/reassembly lives in `reassembly.rs`.
+Protocol layer: proofs of the shared secret (`auth.rs`) and the wire format (`protocol.rs`) with `ClientHello`, `ClientConnect`, `ServerConnectResponse`, `UdpPacket`, and `Address`. Messages are serialized with `bincode` and framed with length-delimited codec (`codec.rs`). UDP fragmentation/reassembly lives in `reassembly.rs`.
 
 ### `crates/ombrac-transport`
 
@@ -106,7 +106,7 @@ Changes here affect throughput easily. Compare before and after with `benches/tu
 ### `crates/ombrac-client`
 
 Client library and binary. Key modules:
-- `connection/` — `ClientConnection` handles authentication handshake (sends `ClientHello`, waits for `ServerAuthResponse`), automatic reconnection with exponential backoff (1s–10s), and per-stream `ClientConnect` negotiation. `open_early()` returns before the server has answered, `open_bidirectional()` after. After a reconnect, requests are sent before the server has accepted the secret
+- `connection/` — `ClientConnection` handles authentication handshake (sends `ClientHello`, waits for `ServerAuthResponse` and checks the proof of the server), automatic reconnection with exponential backoff (1s–10s), and per-stream `ClientConnect` negotiation. `open_early()` returns before the server has answered, `open_bidirectional()` after. After a reconnect, requests are sent before the server has accepted the secret, unless the server was not verified by TLS
 - `client.rs` — `Client<T, C>` wraps `ClientConnection` and optionally a `UdpDispatcher` for datagram mode
 - `endpoint/` — SOCKS5, HTTP/HTTPS proxy, and TUN device endpoints that feed into `Client`
 - `service.rs` — `OmbracClient` high-level API that wires config → QUIC transport → `Client` → endpoints
@@ -115,7 +115,7 @@ Client library and binary. Key modules:
 ### `crates/ombrac-server`
 
 Server library and binary. Key modules:
-- `connection/` — `ConnectionAcceptor` reads `ClientHello`, authenticates (blake3 hash of secret), then dispatches per-stream `ClientConnect` to TCP/UDP handlers
+- `connection/` — `ConnectionAcceptor` reads `ClientHello`, authenticates, then dispatches per-stream `ClientConnect` to TCP/UDP handlers
 - `service.rs` — `OmbracServer` high-level API
 
 ### `crates/ombrac-netstack`
@@ -133,8 +133,12 @@ Both `ombrac-client` and `ombrac-server` share the same feature structure:
 ### Protocol flow
 
 **Handshake (once per QUIC connection):**
-1. Client opens stream → sends `ClientMessage::Hello` (version + blake3(secret) + options)
-2. Server replies `ServerAuthResponse::Ok` or `Err`
+1. Client opens stream → sends `ClientMessage::Hello` (version + proof + options). The proof is a keyed hash of the TLS channel binding (`auth.rs`), so the secret is never sent and a proof is worth nothing on another connection
+2. Server replies `ServerAuthResponse::Ok` with its own proof, or `Err` with a `Refusal` (other version, too many connections). A client that does not know the secret gets no answer, only a closed connection after a random delay
+
+The layout of the hello, the proof in it and the refusals must stay the same in later versions, so that both sides can explain a mismatch.
+
+**0-RTT (`zero_rtt` on both sides, `tls` or `m-tls`):** when the client reconnects, hello and requests go along with the handshake. The TLS exporter is not available then, so the binding comes from the 0-RTT keys. Sessions can be used once, which rules out replays. If the server does not know the session, `ombrac-quic` closes the connection and the client connects again without 0-RTT.
 
 **Per-request (stream mode):**
 1. Client opens new bidirectional stream → sends `ClientMessage::Connect(address)`
@@ -143,7 +147,7 @@ Both `ombrac-client` and `ombrac-server` share the same feature structure:
 4. Stream becomes raw TCP proxy. Each direction ends on its own; a reset means that data is missing
 
 **UDP (datagram mode):**
-- Client sends `UdpPacket` datagrams; large packets are fragmented and reassembled on the server side using `reassembly.rs`
+- Both sides send `UdpPacket` datagrams. Packets of up to 1280 bytes that do not fit into one are split (`UdpPacket::encode_datagrams`) and reassembled (`reassembly.rs`). Larger ones are dropped, so that MTU discovery inside the tunnel works
 
 ### Config
 
