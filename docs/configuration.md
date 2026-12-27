@@ -8,7 +8,7 @@ Ombrac supports three TLS modes, controlled by `tls_mode`:
 
 | Mode | Description |
 |------|-------------|
-| `tls` | Standard TLS. The server requires `tls_cert` + `tls_key`. The client verifies the server certificate against system roots, or a custom CA via `ca_cert`. |
+| `tls` | Standard TLS. The server requires `tls_cert` + `tls_key`. The client verifies the server certificate against the public CAs that Mozilla trusts, or a custom CA via `ca_cert`. The list of public CAs is built into the program, so a CA that is only installed in the system has to be given as `ca_cert`. |
 | `m-tls` | Mutual TLS. Both sides present certificates. The server additionally requires `ca_cert` to verify clients; the client requires `client_cert` + `client_key`. |
 | `insecure` | Skips certificate verification. The client recognizes the server only by the [secret](#secret). For testing. |
 
@@ -181,8 +181,8 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
     "http": "127.0.0.1:8080",
     "fast_open": true,
     "tun": {
-      "tun_ipv4": "10.0.0.1/8",
-      "tun_ipv6": "fd00::1/8",
+      "tun_ipv4": "198.19.0.1/24",
+      "tun_ipv6": "fd00::1/64",
       "tun_mtu": 1500,
       "fake_dns": "198.18.0.0/16",
       "disable_udp_443": false
@@ -228,7 +228,7 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
 | Field | Type | Description | Default |
 |-------|------|-------------|---------|
 | `tls_mode` | string | `tls`, `m-tls`, or `insecure` | `tls` |
-| `ca_cert` | string | CA certificate path; uses system roots if omitted | |
+| `ca_cert` | string | CA certificate path; uses the built-in list of public CAs if omitted | |
 | `client_cert` | string | Client certificate path for mTLS | |
 | `client_key` | string | Client private key path for mTLS | |
 | `server_name` | string | TLS server name override | *(derived from `server`)* |

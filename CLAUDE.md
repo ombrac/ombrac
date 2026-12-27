@@ -151,7 +151,7 @@ The layout of the hello, the proof in it and the refusals must stay the same in 
 
 ### Config
 
-Both binaries support a JSON config file (`-c config.json`) or CLI flags. Config structs are in `config/mod.rs` (`ServiceConfig`, `TransportConfig`, `EndpointConfig`). TLS modes: `tls` (system roots or custom CA), `m-tls` (mutual TLS), `insecure`.
+Both binaries support a JSON config file (`-c config.json`) or CLI flags. Config structs are in `config/mod.rs` (`ServiceConfig`, `TransportConfig`, `EndpointConfig`). TLS modes: `tls` (built-in public CAs or custom CA), `m-tls` (mutual TLS), `insecure`.
 
 ### Cross-compilation
 

@@ -86,7 +86,7 @@ Options:
 | `--bind <ADDR>` | Local address to bind the QUIC transport | |
 | `--server-name <STR>` | TLS server name (derived from `--server` if omitted) | |
 | `--tls-mode <MODE>` | TLS mode: `tls`, `m-tls`, `insecure` | `tls` |
-| `--ca-cert <FILE>` | CA certificate; uses system roots if omitted | |
+| `--ca-cert <FILE>` | CA certificate; uses the built-in list of public CAs if omitted | |
 | `--client-cert <FILE>` | Client certificate for mTLS | |
 | `--client-key <FILE>` | Client private key for mTLS | |
 | `--zero-rtt <BOOL>` | Send requests together with the handshake when reconnecting | `true` |
