@@ -1,6 +1,6 @@
 # Configuration Reference
 
-Both binaries accept a JSON configuration file via `-c / --config`. CLI flags override the corresponding JSON fields.
+Both binaries accept a JSON configuration file via `-c / --config`. CLI flags override the corresponding JSON fields. A field that the program does not know is ignored, with a warning when it starts.
 
 ## TLS Certificates
 
@@ -48,6 +48,10 @@ The server runs one thread per CPU, and each connection stays on one of them. Th
 
 Use `transport.workers` to leave CPUs to other programs.
 
+## UDP packet size
+
+A UDP packet travels in a single QUIC packet, so it has to fit into one. Larger ones are dropped, as in a network with a smaller MTU, and the application is expected to send less at a time. On a link with the usual MTU of 1500 bytes there is room for about 1350 bytes. On links with a smaller MTU there is less, and QUIC inside the tunnel, which needs 1200 bytes, may not work. Browsers then use TCP. To save them the attempt, set `tun.disable_udp_443`.
+
 ## UDP receive buffer
 
 Ombrac asks the system for a 4 MiB receive buffer on each QUIC socket. Linux allows only about 200 KB unless it is told otherwise. Fast downloads then lose packets on the receiving machine, and Ombrac logs `the system limits the udp receive buffer`. To allow the full size:
@@ -77,8 +81,8 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
     "max_streams": 1000
   },
   "connection": {
-    "max_connections": 1024,
-    "auth_timeout_secs": 15
+    "max_connections": 10000,
+    "auth_timeout_secs": 10
   },
   "logging": {
     "log_level": "INFO"
@@ -102,12 +106,12 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
 | `tls_key` | string | Server TLS private key path (PEM) | |
 | `ca_cert` | string | CA certificate for mTLS client verification | |
 | `zero_rtt` | bool | Enable 0-RTT fast reconnect | `false` |
-| `alpn_protocols` | string | ALPN protocol list | `h3` |
+| `alpn_protocols` | string or list | ALPN protocols, such as `"h3"` or `["h3", "h2"]` | `h3` |
 | `congestion` | string | `bbr`, `cubic`, or `newreno` | `bbr` |
 | `cwnd_init` | integer | Initial congestion window (bytes) | |
 | `idle_timeout` | integer | Idle timeout before closing connection (ms) | `30000` |
 | `keep_alive` | integer | Keep-alive interval (ms) | `8000` |
-| `max_streams` | integer | Max simultaneous bidirectional streams | `1000` |
+| `max_streams` | integer | TCP connections that one client can have open at once. Further ones wait until another one ends | `1000` |
 | `stream_receive_window` | integer | Largest per-stream receive window (bytes); see [Flow-control windows](#flow-control-windows) | `67108864` |
 | `receive_window` | integer | Receive window for the whole connection (bytes) | *(unlimited)* |
 | `send_window` | integer | Max unacknowledged bytes buffered for sending, whole connection | `67108864` |
@@ -117,8 +121,10 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
 
 | Field | Type | Description | Default |
 |-------|------|-------------|---------|
-| `max_connections` | integer | Maximum number of concurrent connections | `1024` |
-| `auth_timeout_secs` | integer | Seconds to wait for client authentication | `15` |
+| `max_connections` | integer | Maximum number of concurrent connections | `10000` |
+| `auth_timeout_secs` | integer | Seconds to wait for client authentication | `10` |
+| `max_concurrent_streams` | integer | TCP connections that one client is served at once, further ones wait. `transport.max_streams` applies first, so this only matters when it is lower | `4096` |
+| `max_concurrent_datagrams` | integer | UDP packets of one client that may wait at once, for example for DNS | `4096` |
 
 **`logging`**
 
@@ -153,8 +159,7 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
     "zero_rtt": false,
     "congestion": "bbr",
     "idle_timeout": 30000,
-    "keep_alive": 8000,
-    "max_streams": 100
+    "keep_alive": 8000
   },
   "logging": {
     "log_level": "INFO"
@@ -194,12 +199,12 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
 | `server_name` | string | TLS server name override | *(derived from `server`)* |
 | `bind` | string | Local address to bind the QUIC transport | |
 | `zero_rtt` | bool | Enable 0-RTT fast reconnect | `false` |
-| `alpn_protocols` | string | ALPN protocol list | `h3` |
+| `alpn_protocols` | string or list | ALPN protocols, such as `"h3"` or `["h3", "h2"]` | `h3` |
 | `congestion` | string | `bbr`, `cubic`, or `newreno` | `bbr` |
 | `cwnd_init` | integer | Initial congestion window (bytes) | |
 | `idle_timeout` | integer | Idle timeout before closing connection (ms) | `30000` |
 | `keep_alive` | integer | Keep-alive interval (ms) | `8000` |
-| `max_streams` | integer | Max simultaneous bidirectional streams | `100` |
+| `max_streams` | integer | No effect at present: this limits the streams that the server opens, and it opens none. See `max_streams` of the server | `100` |
 | `stream_receive_window` | integer | Largest per-stream receive window (bytes); see [Flow-control windows](#flow-control-windows) | `67108864` |
 | `receive_window` | integer | Receive window for the whole connection (bytes) | *(unlimited)* |
 | `send_window` | integer | Max unacknowledged bytes buffered for sending, whole connection | `67108864` |

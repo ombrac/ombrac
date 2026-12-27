@@ -67,6 +67,7 @@ hickory-resolver = { version = "0.26", features = ["tokio", "system-config"], de
 # binary
 clap = { version = "4", default-features = false }
 serde = { version = "1", default-features = false }
+serde_ignored = { version = "0.1" }
 serde_json = { version = "1" }
 
 # quic

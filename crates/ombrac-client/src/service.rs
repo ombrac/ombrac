@@ -422,21 +422,31 @@ impl OmbracClient {
     }
 }
 
+/// The host in `host:port`. An IPv6 address comes without its brackets, as
+/// certificates are checked against the address itself.
+fn host_of(server: &str) -> Option<&str> {
+    let (host, _port) = server.rsplit_once(':')?;
+    Some(
+        host.strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(host),
+    )
+}
+
 async fn quic_client_from_config(config: &ServiceConfig) -> io::Result<QuicClient> {
     let server = &config.server;
     let transport_cfg = &config.transport;
 
     let server_name = match &transport_cfg.server_name {
         Some(value) => value.clone(),
-        None => {
-            let pos = server.rfind(':').ok_or_else(|| {
+        None => host_of(server)
+            .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("invalid server address: {}", server),
                 )
-            })?;
-            server[..pos].to_string()
-        }
+            })?
+            .to_string(),
     };
 
     let addrs: Vec<_> = tokio::net::lookup_host(server).await?.collect();
@@ -448,6 +458,9 @@ async fn quic_client_from_config(config: &ServiceConfig) -> io::Result<QuicClien
     })?;
 
     let mut quic_config = QuicConfig::new(server_addr, server_name);
+    if let Some(addr) = transport_cfg.bind {
+        quic_config.bind_addr = addr;
+    }
 
     quic_config.enable_zero_rtt = transport_cfg.zero_rtt.unwrap_or(false);
     if let Some(protocols) = &transport_cfg.alpn_protocols {
@@ -517,4 +530,17 @@ async fn quic_client_from_config(config: &ServiceConfig) -> io::Result<QuicClien
     quic_config.transport_config(transport_config);
 
     Ok(QuicClient::new(quic_config)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_of_a_server_address() {
+        assert_eq!(host_of("example.com:443"), Some("example.com"));
+        assert_eq!(host_of("192.0.2.1:443"), Some("192.0.2.1"));
+        assert_eq!(host_of("[2001:db8::1]:443"), Some("2001:db8::1"));
+        assert_eq!(host_of("example.com"), None);
+    }
 }
