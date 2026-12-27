@@ -10,7 +10,7 @@ While Ombrac is below 1.0, a new minor version can change the behaviour. The cha
 
 These changes are on the main branch and not released yet.
 
-**Update client and server together.** The protocol has changed to version 2, and clients and servers of v0.8.0 and older can't connect to newer ones or the other way round. If only one side is new, the client says `the server closed the connection during authentication`. Configuration files can stay as they are, apart from the removed settings.
+**Update client and server together.** The protocol has changed to version 2, and clients and servers of v0.8.0 and older can't connect to newer ones or the other way round. A new client then says `the server closed the connection during authentication`, and an old one only `connection lost`. A new server writes to its log that the client speaks version 1. Configuration files can stay as they are, apart from the removed settings.
 
 **Removed**
 

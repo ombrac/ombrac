@@ -12,6 +12,7 @@ The client connects before it opens its proxies, and ends if that fails.
 |---------|--------|
 | `client authentication timed out after 10s` | No answer from the server, see [below](#no-answer-from-the-server) |
 | `the server closed the connection during authentication` | The secrets differ, or one side is v0.8.0 or older, see [Upgrading](./upgrading.md). The log of the server says more. With `m-tls` on the server, it can also be a client without a certificate |
+| `connection lost` | The client is v0.8.0 or older and the server is newer, see [Upgrading](./upgrading.md) |
 | `the server speaks version … of the protocol` | Update the older side, see [Upgrading](./upgrading.md) |
 | `the server has reached its limit of connections` | Raise `connection.max_connections` of the server |
 | `this is not the server` | Whoever answered does not know the secret. Check the address in `server` |
