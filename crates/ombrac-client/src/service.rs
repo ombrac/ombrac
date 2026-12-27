@@ -131,7 +131,7 @@ impl OmbracClient {
 
         info!("binding udp socket to {}", transport.local_addr()?);
 
-        let secret = *blake3::hash(config.secret.as_bytes()).as_bytes();
+        let secret = ombrac::auth::derive_secret(&config.secret);
         let client = Arc::new(
             Client::new(
                 transport,

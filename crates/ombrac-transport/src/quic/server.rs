@@ -8,6 +8,7 @@ use std::time::Duration;
 use async_channel::{Receiver, Sender};
 use ombrac_macros::{debug, error, warn};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::server::ServerSessionMemoryCache;
 use tokio::sync::watch;
 
 use super::error::{Error, Result};
@@ -131,13 +132,20 @@ impl Config {
         tls_config.alpn_protocols = self.alpn_protocols.clone();
 
         if self.enable_zero_rtt {
-            tls_config.send_half_rtt_data = true;
             tls_config.max_early_data_size = u32::MAX;
+            // Every session allows 0-RTT once, which is what makes it safe: whoever
+            // sends a recorded request again gets nothing. The server has to remember
+            // the sessions for that.
+            tls_config.session_storage = ServerSessionMemoryCache::new(ZERO_RTT_SESSIONS);
         }
 
         Ok(tls_config)
     }
 }
+
+/// How many sessions a server with 0-RTT remembers. A client gets two of them
+/// with every connection, and a session takes about 300 bytes.
+const ZERO_RTT_SESSIONS: usize = 8192;
 
 impl Default for Config {
     fn default() -> Self {
@@ -305,9 +313,9 @@ async fn accept_loop(
         let sender_clone = sender.clone();
 
         tokio::select! {
-            Some(accept) = endpoint.accept() => {
+            Some(incoming) = endpoint.accept() => {
                 tokio::spawn(async move {
-                    match accept.await {
+                    match establish(incoming).await {
                         Ok(connection) => {
                             debug!("Accept connection from {}", connection.remote_address());
                             if sender_clone.send(connection).await.is_err() {
@@ -325,6 +333,21 @@ async fn accept_loop(
                 break;
             }
         }
+    }
+}
+
+/// Waits for the handshake, unless the client has sent requests along with it.
+async fn establish(
+    incoming: ombrac_quic::Incoming,
+) -> std::result::Result<ombrac_quic::Connection, ombrac_quic::ConnectionError> {
+    let mut connecting = incoming.accept()?;
+    connecting.handshake_data().await?;
+    if !connecting.has_0rtt() {
+        return connecting.await;
+    }
+    match connecting.into_0rtt() {
+        Ok((connection, _)) => Ok(connection),
+        Err(connecting) => connecting.await,
     }
 }
 

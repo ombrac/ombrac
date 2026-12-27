@@ -261,7 +261,7 @@ mod tests {
     fn test_client_message_hello_roundtrip() {
         let msg = ClientMessage::Hello(ClientHello {
             version: PROTOCOL_VERSION,
-            secret: [1u8; 32],
+            proof: [1u8; 32],
             options: Bytes::new(),
         });
         let bytes = encode(&msg).unwrap();

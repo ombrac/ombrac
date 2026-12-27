@@ -92,7 +92,6 @@ ombrac-transport = { workspace = true, features = ["quic"] }
 ombrac-netstack = { workspace = true, optional = true }
 
 bytes = { workspace = true }
-blake3 = { workspace = true }
 bincode = { workspace = true }
 futures = { workspace = true }
 arc-swap = { workspace = true }

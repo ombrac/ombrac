@@ -4,10 +4,11 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use ombrac_macros::{debug, info, warn};
+use ombrac_macros::{info, warn};
+use ombrac_quic::WeakConnection;
 
 use super::Result;
 use crate::quic::TransportConfig;
@@ -119,7 +120,12 @@ impl Config {
         }
 
         if self.enable_zero_rtt {
-            tls_config.enable_early_data = true;
+            if self.skip_server_verification {
+                // Requests would go to anybody who has answered the last time.
+                warn!("0-rtt is not used, as it needs tls certificate verification");
+            } else {
+                tls_config.enable_early_data = true;
+            }
         }
 
         Ok(tls_config)
@@ -161,7 +167,8 @@ const LOOKUP_LIMIT: Duration = Duration::from_secs(3);
 pub struct Client {
     config: Config,
     endpoint: ombrac_quic::Endpoint,
-    target: Mutex<Target>,
+    target: Arc<Mutex<Target>>,
+    last_connection: Mutex<Option<WeakConnection>>,
 }
 
 /// Where the server was seen last.
@@ -172,6 +179,8 @@ struct Target {
     tried: bool,
     /// Whether the last attempt has reached the server there.
     reached: bool,
+    /// Whether the server may still know the last session, which 0-RTT needs.
+    has_session: bool,
 }
 
 impl Target {
@@ -187,6 +196,20 @@ impl Target {
             None => addrs.first().copied().unwrap_or(self.addr),
         }
     }
+}
+
+/// Whether the connection has ended in a way that tells that the server was
+/// restarted, and has forgotten all sessions.
+fn ended_by_server(connection: &ombrac_quic::Connection) -> bool {
+    use ombrac_quic::ConnectionError::*;
+    matches!(
+        connection.close_reason(),
+        Some(Reset | ConnectionClosed(_) | ApplicationClosed(_))
+    )
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The address to bind to when any will do.
@@ -219,15 +242,17 @@ impl Client {
         )?;
         endpoint.set_default_client_config(client_config);
 
-        let target = Mutex::new(Target {
+        let target = Target {
             addr: config.server_addr,
             tried: false,
             reached: false,
-        });
+            has_session: false,
+        };
         Ok(Self {
             config,
             endpoint,
-            target,
+            target: Arc::new(Mutex::new(target)),
+            last_connection: Mutex::new(None),
         })
     }
 
@@ -240,13 +265,9 @@ impl Client {
         Ok(())
     }
 
-    fn target(&self) -> std::sync::MutexGuard<'_, Target> {
-        self.target.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// The address of the server to try next.
     async fn next_server_addr(&self) -> SocketAddr {
-        let target = *self.target();
+        let target = *lock(&self.target);
         let addr = match &self.config.resolver {
             Some(resolver) if target.tried => {
                 let addrs = match tokio::time::timeout(LOOKUP_LIMIT, resolver.0()).await {
@@ -265,10 +286,11 @@ impl Client {
             _ => target.addr,
         };
         // Until it has worked. The caller may give up at any time.
-        *self.target() = Target {
+        *lock(&self.target) = Target {
             addr,
             tried: true,
             reached: false,
+            has_session: target.has_session,
         };
         addr
     }
@@ -287,41 +309,73 @@ impl Client {
         Ok(())
     }
 
+    /// Connects to the server.
+    ///
+    /// With 0-RTT, this returns before the server has answered if there is a
+    /// session with it that can be resumed.
     pub async fn connect(&self) -> Result<ombrac_quic::Connection> {
         let server_addr = self.next_server_addr().await;
         self.match_address_family(server_addr)?;
-        let connecting = self
+        let mut connecting = self
             .endpoint
             .connect(server_addr, &self.config.server_name)?;
 
-        let (connection, _is_zero_rtt_accepted) = if self.config.enable_zero_rtt {
+        if self.take_session() {
             match connecting.into_0rtt() {
-                Ok((conn, zero_rtt_accepted)) => {
-                    let is_accepted = zero_rtt_accepted.await;
-                    if !is_accepted {
-                        warn!("zero-rtt connection not accepted by server");
-                    }
-
-                    (conn, is_accepted)
+                Ok((connection, accepted)) => {
+                    info!(
+                        server = %self.config.server_name,
+                        addr = %server_addr,
+                        "resuming the last session with 0-rtt"
+                    );
+                    *lock(&self.last_connection) = Some(connection.downgrade());
+                    let target = self.target.clone();
+                    let connection_ref = connection.downgrade();
+                    tokio::spawn(async move {
+                        let accepted = accepted.await;
+                        let rejected = connection_ref
+                            .upgrade()
+                            .is_some_and(|connection| connection.zero_rtt_rejected());
+                        if rejected {
+                            info!("the server does not know the last session any more");
+                        }
+                        let mut target = lock(&target);
+                        target.reached |= accepted || rejected;
+                        target.has_session = !rejected;
+                    });
+                    return Ok(connection);
                 }
-                Err(conn) => {
-                    debug!("zero-rtt not available, using regular connection");
-                    (conn.await?, false)
-                }
+                Err(not_resumable) => connecting = not_resumable,
             }
-        } else {
-            (connecting.await?, false)
-        };
+        }
 
+        let connection = connecting.await?;
         info!(
             server = %self.config.server_name,
             addr = %server_addr,
-            zero_rtt = if _is_zero_rtt_accepted { Some(true) } else { None },
             "connection established"
         );
-        self.target().reached = true;
+        *lock(&self.last_connection) = Some(connection.downgrade());
+        let mut target = lock(&self.target);
+        target.reached = true;
+        target.has_session = true;
+        drop(target);
 
         Ok(connection)
+    }
+
+    /// Whether to send requests along with the handshake.
+    ///
+    /// If the server does not know the session, they are lost, and it takes
+    /// longer than without. So this returns `false` from then on, until it is
+    /// clear that the server has accepted them.
+    fn take_session(&self) -> bool {
+        let last_connection = lock(&self.last_connection).take();
+        let has_ended = last_connection
+            .and_then(|connection| connection.upgrade())
+            .is_some_and(|connection| ended_by_server(&connection));
+        let has_session = std::mem::take(&mut lock(&self.target).has_session);
+        self.config.enable_zero_rtt && has_session && !has_ended
     }
 }
 
@@ -338,6 +392,10 @@ impl crate::Initiator for Client {
 
     async fn connect(&self) -> io::Result<Self::Connection> {
         Client::connect(self).await.map_err(io::Error::other)
+    }
+
+    fn verifies_server(&self) -> bool {
+        !self.config.skip_server_verification
     }
 
     async fn close(&self) {
@@ -358,6 +416,7 @@ mod tests {
             addr: addr(2),
             tried: true,
             reached: true,
+            has_session: true,
         };
         assert_eq!(working.choose(&[addr(1), addr(2), addr(3)]), addr(2));
         assert_eq!(working.choose(&[addr(1), addr(3)]), addr(1), "it moved");

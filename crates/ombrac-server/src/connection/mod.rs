@@ -21,13 +21,21 @@ use tokio_util::sync::CancellationToken;
 #[cfg(feature = "tracing")]
 use tracing::Instrument;
 
+use ombrac::auth::{self, Binding};
 use ombrac::codec;
 use ombrac::metrics::Metrics;
-use ombrac::protocol;
+use ombrac::protocol::{self, PROTOCOL_VERSION, Refusal, Secret, ServerAuthResponse};
 use ombrac_macros::{debug, error, warn};
 use ombrac_transport::{Acceptor, Connection};
 
 use crate::config::ConnectionConfig;
+
+/// How many clients at a time are told that there are too many connections.
+/// Beyond that, they are turned away without a reason.
+const MAX_REFUSALS: usize = 32;
+
+/// How long a client may take to receive why it was refused.
+const REFUSAL_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Processes a single client connection, handling authentication and tunnel management.
 ///
@@ -58,7 +66,7 @@ impl<C: Connection> ClientConnectionProcessor<C> {
         A: Authenticator<C>,
     {
         let (auth_context, connection) =
-            Self::perform_authentication(connection, authenticator, &config).await?;
+            Self::perform_authentication(connection, authenticator, &config, None).await?;
 
         let transport_connection = Arc::new(connection);
 
@@ -83,10 +91,28 @@ impl<C: Connection> ClientConnectionProcessor<C> {
         Ok(())
     }
 
+    /// Turns a client away. It is told why if it knows the secret.
+    async fn refuse<A>(
+        connection: C,
+        authenticator: &A,
+        config: &ConnectionConfig,
+        refusal: Refusal,
+    ) where
+        A: Authenticator<C>,
+    {
+        let _ =
+            Self::perform_authentication(connection, authenticator, config, Some(refusal)).await;
+    }
+
+    /// Lets the client prove that it knows the secret, and does the same.
+    ///
+    /// With a `refusal`, the client gets this as an answer in any case. The method
+    /// always fails then.
     async fn perform_authentication<A: Authenticator<C>>(
         connection: C,
         authenticator: &A,
         config: &ConnectionConfig,
+        refusal: Option<Refusal>,
     ) -> io::Result<(A::AuthContext, C)> {
         let auth_timeout = Duration::from_secs(config.auth_timeout_secs());
 
@@ -113,25 +139,52 @@ impl<C: Connection> ClientConnectionProcessor<C> {
         let mut control_frame = Framed::new(&mut control_stream, codec::length_codec());
 
         let result = async {
+            let binding = connection.binding()?;
+
             // Read and parse hello message
             let hello = Self::read_hello_message(&mut control_frame, hello_deadline).await?;
 
-            #[cfg(feature = "tracing")]
-            Self::trace_auth(&hello);
-
             // Verify authentication
-            Self::verify_authentication(&hello, authenticator, auth_timeout, &mut control_frame)
-                .await
+            let verified =
+                tokio::time::timeout(auth_timeout, authenticator.verify(&hello, &binding))
+                    .await?
+                    .map_err(|e| explain_failure(e, &hello))?;
+            let proof = auth::server_proof(&verified.secret, &binding);
+            io::Result::Ok((hello.version, verified.context, proof))
         }
         .await;
 
-        match result {
-            Ok(auth_context) => Ok((auth_context, connection)),
+        // The client is not told what was wrong. Whoever does not know the secret
+        // should not find out what kind of server this is.
+        let (version, auth_context, proof) = match result {
+            Ok(result) => result,
             Err(e) => {
                 Self::disconnect_with_random_delay(&mut control_stream).await;
-                Err(e)
+                return Err(e);
             }
+        };
+
+        let refusal = if version == PROTOCOL_VERSION {
+            refusal
+        } else {
+            Some(Refusal::Version(PROTOCOL_VERSION))
+        };
+        if let Some(refusal) = refusal {
+            let error = io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                format!("told the client that {refusal}"),
+            );
+            let response = ServerAuthResponse::Err(refusal);
+            Self::send_auth_response(&mut control_frame, &response, auth_timeout).await?;
+            // The client closes the connection when it has got the answer. If this
+            // side was first, the answer might get lost.
+            let _ = tokio::time::timeout(REFUSAL_TIMEOUT, control_frame.next()).await;
+            return Err(error);
         }
+
+        let response = ServerAuthResponse::Ok { proof };
+        Self::send_auth_response(&mut control_frame, &response, auth_timeout).await?;
+        Ok((auth_context, connection))
     }
 
     /// Reads and parses the hello message from the client.
@@ -173,54 +226,26 @@ impl<C: Connection> ClientConnectionProcessor<C> {
         }
     }
 
-    /// Verifies authentication and sends response.
-    async fn verify_authentication<A: Authenticator<C>>(
-        hello: &protocol::ClientHello,
-        authenticator: &A,
-        timeout: Duration,
-        control_frame: &mut Framed<&mut <C as Connection>::Stream, codec::LengthDelimitedCodec>,
-    ) -> io::Result<A::AuthContext>
-    where
-        C: Connection,
-    {
-        // Check protocol version
-        if hello.version != protocol::PROTOCOL_VERSION {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "incompatible version",
-            ));
-        }
-
-        // Perform authentication with timeout
-        let auth_context = tokio::time::timeout(timeout, authenticator.verify(hello)).await??;
-
-        Self::send_auth_ok_response(control_frame, timeout).await?;
-
-        Ok(auth_context)
-    }
-
     /// Sends authentication response with timeout.
-    async fn send_auth_ok_response(
+    async fn send_auth_response(
         control_frame: &mut Framed<&mut <C as Connection>::Stream, codec::LengthDelimitedCodec>,
+        response: &ServerAuthResponse,
         timeout: Duration,
     ) -> io::Result<()>
     where
         C: Connection,
     {
-        tokio::time::timeout(
-            timeout,
-            control_frame.send(protocol::encode(&protocol::ServerAuthResponse::Ok)?),
-        )
-        .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "authentication timeout: failed to send response within {:?}",
-                    timeout
-                ),
-            )
-        })??;
+        tokio::time::timeout(timeout, control_frame.send(protocol::encode(response)?))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "authentication timeout: failed to send response within {:?}",
+                        timeout
+                    ),
+                )
+            })??;
         Ok(())
     }
 
@@ -306,22 +331,21 @@ impl<C: Connection> ClientConnectionProcessor<C> {
 
         handle
     }
+}
 
-    #[cfg(feature = "tracing")]
-    fn trace_auth(hello: &protocol::ClientHello) {
-        use std::io::Write;
-
-        let mut buf = [0u8; 6];
-        let mut cursor = std::io::Cursor::new(&mut buf[..]);
-
-        for byte in hello.secret.iter().take(3) {
-            let _ = write!(cursor, "{:02x}", byte);
-        }
-
-        if let Ok(hex_str) = std::str::from_utf8(&buf) {
-            tracing::Span::current().record("secret", hex_str);
-        }
+/// Says in the log of the server why a client has failed to authenticate.
+fn explain_failure(error: ConnectionAuthError, hello: &protocol::ClientHello) -> io::Error {
+    if error == ConnectionAuthError::InvalidSecret && hello.version != PROTOCOL_VERSION {
+        return io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "the client speaks version {} of the protocol and this server \
+                 version {PROTOCOL_VERSION}, update the older one",
+                hello.version
+            ),
+        );
     }
+    error.into()
 }
 
 /// ConnectionAcceptor manages incoming connections with resource limits and lifecycle control.
@@ -336,6 +360,7 @@ pub struct ConnectionAcceptor<T, A> {
     acceptor: Arc<T>,
     authenticator: Arc<A>,
     connection_semaphore: Arc<Semaphore>,
+    refusals: Arc<Semaphore>,
     config: Arc<ConnectionConfig>,
     metrics: Metrics,
 }
@@ -371,6 +396,7 @@ impl<T: Acceptor, A: Authenticator<T::Connection> + 'static> ConnectionAcceptor<
             acceptor: Arc::new(acceptor),
             authenticator: Arc::new(authenticator),
             connection_semaphore: connections,
+            refusals: Arc::new(Semaphore::new(MAX_REFUSALS)),
             config,
             metrics,
         }
@@ -407,6 +433,7 @@ impl<T: Acceptor, A: Authenticator<T::Connection> + 'static> ConnectionAcceptor<
                         accepted,
                         Arc::clone(&self.authenticator),
                         Arc::clone(&self.connection_semaphore),
+                        Arc::clone(&self.refusals),
                         Arc::clone(&self.config),
                         self.metrics.clone(),
                     );
@@ -422,6 +449,7 @@ impl<T: Acceptor, A: Authenticator<T::Connection> + 'static> ConnectionAcceptor<
         result: io::Result<<T as Acceptor>::Connection>,
         authenticator: Arc<A>,
         semaphore: Arc<Semaphore>,
+        refusals: Arc<Semaphore>,
         config: Arc<ConnectionConfig>,
         metrics: Metrics,
     ) {
@@ -461,6 +489,18 @@ impl<T: Acceptor, A: Authenticator<T::Connection> + 'static> ConnectionAcceptor<
                         "connection rejected: maximum concurrent connections ({}) reached",
                         config.max_connections()
                     );
+                    if let Ok(permit) = refusals.try_acquire_owned() {
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            ClientConnectionProcessor::refuse(
+                                connection,
+                                authenticator.as_ref(),
+                                &config,
+                                Refusal::TooManyConnections,
+                            )
+                            .await;
+                        });
+                    }
                 }
             },
             Err(err) => {
@@ -491,7 +531,6 @@ impl<T: Acceptor, A: Authenticator<T::Connection> + 'static> ConnectionAcceptor<
             fields(
                 id = connection.id(),
                 from = tracing::field::Empty,
-                secret = tracing::field::Empty,
                 reason = tracing::field::Empty
             )
         )
@@ -553,8 +592,6 @@ impl<C: Connection> ConnectionHandle<C> {
 /// Authentication error types returned by the server during authentication.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionAuthError {
-    /// Client protocol version is not supported by the server.
-    IncompatibleVersion,
     /// Authentication secret is invalid or incorrect.
     InvalidSecret,
     /// Internal server error during authentication processing.
@@ -566,9 +603,6 @@ pub enum ConnectionAuthError {
 impl From<ConnectionAuthError> for io::Error {
     fn from(value: ConnectionAuthError) -> Self {
         match value {
-            ConnectionAuthError::IncompatibleVersion => {
-                io::Error::new(io::ErrorKind::Unsupported, "incompatible protocol version")
-            }
             ConnectionAuthError::InvalidSecret => io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "invalid authentication secret",
@@ -582,6 +616,15 @@ impl From<ConnectionAuthError> for io::Error {
     }
 }
 
+/// A client that has proven to know a secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verified<T> {
+    /// The secret of the client. The server proves that it knows it as well.
+    pub secret: Secret,
+    /// Passed on to [`Authenticator::accept`].
+    pub context: T,
+}
+
 /// Authenticator trait for verifying and accepting client connections.
 ///
 /// This trait provides authentication logic for incoming connections.
@@ -591,15 +634,18 @@ pub trait Authenticator<T>: Send + Sync {
     /// Context type that can be passed from verification to acceptance.
     type AuthContext: Send;
 
-    /// Verifies the client's hello message and returns an authentication context.
+    /// Finds out which secret the client knows, if any.
     ///
-    /// This method is called during the authentication phase to verify the client's
-    /// credentials. If verification succeeds, it returns a context that will
-    /// be passed to `accept`.
+    /// That is the one for which [`client_proof`](ombrac::auth::client_proof) with
+    /// the binding of the connection matches the proof in the hello message.
+    ///
+    /// The version in the message may be another one than that of the server. The
+    /// client is told so if it knows the secret.
     fn verify(
         &self,
         hello: &protocol::ClientHello,
-    ) -> impl Future<Output = Result<Self::AuthContext, ConnectionAuthError>> + Send;
+        binding: &Binding,
+    ) -> impl Future<Output = Result<Verified<Self::AuthContext>, ConnectionAuthError>> + Send;
 
     /// Called after successful authentication to handle the accepted connection.
     ///
@@ -613,13 +659,19 @@ pub trait Authenticator<T>: Send + Sync {
     ) -> impl Future<Output = ()> + Send;
 }
 
-impl<T: Send + Sync> Authenticator<T> for ombrac::protocol::Secret {
+impl<T: Send + Sync> Authenticator<T> for Secret {
     type AuthContext = ();
 
-    async fn verify(&self, hello: &protocol::ClientHello) -> Result<(), ConnectionAuthError> {
-        // Takes the same time wherever the first difference is.
-        if blake3::Hash::from(hello.secret) == blake3::Hash::from(*self) {
-            Ok(())
+    async fn verify(
+        &self,
+        hello: &protocol::ClientHello,
+        binding: &Binding,
+    ) -> Result<Verified<()>, ConnectionAuthError> {
+        if auth::matches(&hello.proof, &auth::client_proof(self, binding)) {
+            Ok(Verified {
+                secret: *self,
+                context: (),
+            })
         } else {
             Err(ConnectionAuthError::InvalidSecret)
         }

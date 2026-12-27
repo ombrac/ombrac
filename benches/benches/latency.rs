@@ -13,8 +13,8 @@ fn bench_encode_latency(c: &mut Criterion) {
     let mut group = c.benchmark_group("latency/encode");
 
     let hello = ClientHello {
-        version: 1,
-        secret: [0u8; 32],
+        version: 2,
+        proof: [0u8; 32],
         options: Bytes::new(),
     };
     let connect = ClientConnect {
@@ -43,8 +43,8 @@ fn bench_decode_latency(c: &mut Criterion) {
     let mut group = c.benchmark_group("latency/decode");
 
     let hello = ClientHello {
-        version: 1,
-        secret: [0u8; 32],
+        version: 2,
+        proof: [0u8; 32],
         options: Bytes::new(),
     };
     let connect = ClientConnect {

@@ -16,12 +16,14 @@ use tokio::sync::{Mutex, Notify, OwnedMutexGuard};
 use tokio::time::Instant;
 use tokio_util::codec::Framed;
 
+use ombrac::auth::{self, Binding};
 use ombrac::codec::{ClientMessage, encode_message, length_codec};
 use ombrac::metrics::Metrics;
 use ombrac::protocol::{
-    self, Address, ClientConnect, ClientHello, PROTOCOL_VERSION, Secret, ServerAuthResponse,
+    self, Address, ClientConnect, ClientHello, PROTOCOL_VERSION, Refusal, Secret,
+    ServerAuthResponse,
 };
-use ombrac_macros::{error, warn};
+use ombrac_macros::{debug, error, warn};
 use ombrac_transport::{Connection, Initiator, Stream};
 
 pub use stream::TunnelStream;
@@ -147,8 +149,8 @@ where
         let options = options.unwrap_or_default();
         let deadline = Instant::now() + AUTH_TIMEOUT;
         let authenticated = before(deadline, async {
-            let (connection, stream) = say_hello(&transport, secret, options.clone()).await?;
-            wait_until_accepted(stream).await?;
+            let (connection, answer) = say_hello(&transport, secret, options.clone()).await?;
+            answer.accepted().await?;
             Ok(connection)
         });
         let connection = match authenticated.await {
@@ -338,7 +340,8 @@ where
     ///
     /// Requests may use the new connection right away. Waiting for the server to
     /// accept the secret would cost them a round trip, and it does not look at
-    /// their streams before that.
+    /// their streams before that. If TLS does not say who has answered, they have
+    /// to wait until the server has proven that it knows the secret too.
     async fn try_reconnect(&self, attempt: OwnedMutexGuard<()>) -> io::Result<()> {
         let started = Instant::now();
         let deadline = started + AUTH_TIMEOUT;
@@ -349,9 +352,15 @@ where
 
         let connected = before(deadline, async {
             self.transport.rebind().await?;
-            say_hello(&self.transport, self.secret, self.options.clone()).await
+            let (connection, answer) =
+                say_hello(&self.transport, self.secret, self.options.clone()).await?;
+            if self.transport.verifies_server() {
+                return Ok((connection, Some(answer)));
+            }
+            answer.accepted().await?;
+            Ok((connection, None))
         });
-        let (connection, stream) = match connected.await {
+        let (connection, answer) = match connected.await {
             Ok(connected) => connected,
             Err(e) => {
                 lock(&self.backoff).failed(started, &e);
@@ -369,13 +378,21 @@ where
         let metrics = self.metrics();
         tokio::spawn(async move {
             let _attempt = attempt;
-            match before(deadline, wait_until_accepted(stream)).await {
+            let accepted = match answer {
+                Some(answer) => before(deadline, answer.accepted()).await,
+                None => Ok(()),
+            };
+            match accepted {
                 Ok(()) => {
                     lock(&backoff).reset();
                     metrics
                         .counters()
                         .reconnect_succeeded
                         .fetch_add(1, Ordering::Relaxed);
+                }
+                // The server is there, so the next attempt does not have to wait.
+                Err(_) if connection.early_data_rejected() => {
+                    debug!("the server did not accept early requests");
                 }
                 Err(e) => {
                     lock(&backoff).failed(started, &e);
@@ -407,21 +424,22 @@ async fn before<R>(deadline: Instant, step: impl Future<Output = io::Result<R>>)
     }
 }
 
-/// Connects to the server and sends it the secret, on the first stream of the
-/// connection. The server answers on the same stream.
+/// Connects to the server and proves to it that this client knows the secret, on
+/// the first stream of the connection. The server answers on the same stream.
 async fn say_hello<T, C>(
     transport: &T,
     secret: Secret,
     options: Bytes,
-) -> io::Result<(C, C::Stream)>
+) -> io::Result<(C, PendingAnswer<C::Stream>)>
 where
     T: Initiator<Connection = C>,
     C: Connection,
 {
     let connection = transport.connect().await?;
+    let binding = connection.binding()?;
     let hello = ClientMessage::Hello(ClientHello {
         version: PROTOCOL_VERSION,
-        secret,
+        proof: auth::client_proof(&secret, &binding),
         options,
     });
     let hello = encode_message(&hello)?;
@@ -432,24 +450,57 @@ where
         Ok(stream)
     };
     let stream = sent.await.map_err(explain_refusal)?;
-    Ok((connection, stream))
+    let answer = PendingAnswer {
+        stream,
+        secret,
+        binding,
+    };
+    Ok((connection, answer))
 }
 
-/// Waits until the server has accepted the secret.
-async fn wait_until_accepted<S: Stream>(mut stream: S) -> io::Result<()> {
-    let answer = Framed::new(&mut stream, length_codec())
-        .next()
-        .await
-        .unwrap_or_else(|| Err(io::ErrorKind::UnexpectedEof.into()))
-        .map_err(explain_refusal)?;
-    match protocol::decode(&answer)? {
-        ServerAuthResponse::Ok => stream.shutdown().await.map_err(explain_refusal),
-        ServerAuthResponse::Err => Err(io::Error::other("authentication failed")),
+/// What the server is going to answer to the hello.
+struct PendingAnswer<S> {
+    stream: S,
+    secret: Secret,
+    binding: Binding,
+}
+
+impl<S: Stream> PendingAnswer<S> {
+    /// Waits until the server has accepted this client, and has proven that it
+    /// knows the secret as well.
+    async fn accepted(mut self) -> io::Result<()> {
+        let answer = Framed::new(&mut self.stream, length_codec())
+            .next()
+            .await
+            .unwrap_or_else(|| Err(io::ErrorKind::UnexpectedEof.into()))
+            .map_err(explain_refusal)?;
+        match protocol::decode(&answer)? {
+            ServerAuthResponse::Ok { proof } => {
+                let expected = auth::server_proof(&self.secret, &self.binding);
+                if !auth::matches(&proof, &expected) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "this is not the server: it does not know the secret, \
+                         somebody may be intercepting the connection",
+                    ));
+                }
+                self.stream.shutdown().await.map_err(explain_refusal)
+            }
+            ServerAuthResponse::Err(refusal) => {
+                let kind = match refusal {
+                    Refusal::Version(_) => io::ErrorKind::Unsupported,
+                    Refusal::TooManyConnections | Refusal::Other => {
+                        io::ErrorKind::ConnectionRefused
+                    }
+                };
+                Err(io::Error::new(kind, refusal.to_string()))
+            }
+        }
     }
 }
 
-/// A server that does not accept a client closes the connection, and does not
-/// say what it did not like.
+/// A server that does not know the secret of a client closes the connection, and
+/// does not say why. One of version 1 does the same for this version.
 fn explain_refusal(e: io::Error) -> io::Error {
     if !is_connection_error(&e) {
         return e;
@@ -458,7 +509,7 @@ fn explain_refusal(e: io::Error) -> io::Error {
         e.kind(),
         format!(
             "the server closed the connection during authentication, \
-             check that the secret and the versions match ({e})"
+             check that both sides have the same secret and version ({e})"
         ),
     )
 }

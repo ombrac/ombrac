@@ -1,3 +1,4 @@
+use std::fmt;
 use std::io;
 use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::LazyLock;
@@ -5,11 +6,18 @@ use std::sync::LazyLock;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
+use crate::auth::Proof;
+
 /// Secret key type for authentication (32 bytes, 256 bits).
+///
+/// See [`derive_secret`](crate::auth::derive_secret).
 pub type Secret = [u8; 32];
 
 /// Current protocol version.
-pub const PROTOCOL_VERSION: u8 = 0x01;
+///
+/// [`ClientHello`], the proof in it and [`Refusal`] have to stay as they are in
+/// later versions, so that both sides can tell their users about a mismatch.
+pub const PROTOCOL_VERSION: u8 = 0x02;
 
 /// Maximum domain name length in bytes (RFC 1035).
 pub const MAX_DOMAIN_LENGTH: usize = 255;
@@ -40,13 +48,13 @@ pub fn decode<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> io::Result<T> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("decode error: {e}")))
 }
 
-/// Client authentication message containing credentials and configuration.
+/// First message of a client, on the first stream of the connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHello {
-    /// Protocol version the client supports.
+    /// Protocol version the client speaks.
     pub version: u8,
-    /// Authentication secret (32-byte hash of the configured secret).
-    pub secret: Secret,
+    /// See [`client_proof`](crate::auth::client_proof).
+    pub proof: Proof,
     /// Optional protocol extensions and configuration (opaque to the protocol).
     #[serde(with = "serde_bytes")]
     pub options: Bytes,
@@ -59,10 +67,49 @@ pub struct ClientConnect {
     pub address: Address,
 }
 
+/// Answer of the server to [`ClientHello`].
+///
+/// There is none for a client that does not know the secret. The server closes
+/// the connection after a while, as it would for anything else that it does not
+/// understand.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerAuthResponse {
-    Ok,
-    Err,
+    /// The client is welcome.
+    Ok {
+        /// See [`server_proof`](crate::auth::server_proof).
+        proof: Proof,
+    },
+    /// The client knows the secret, but the server can't serve it.
+    Err(Refusal),
+}
+
+/// Why a server does not serve a client that knows the secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Refusal {
+    /// The server speaks this version of the protocol, and not the one of the
+    /// client.
+    Version(u8),
+    /// The server has as many connections as it is allowed to.
+    TooManyConnections,
+    /// A reason that this version does not know.
+    #[serde(other)]
+    Other,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Version(version) => write!(
+                f,
+                "the server speaks version {version} of the protocol and the client \
+                 version {PROTOCOL_VERSION}, update the older one"
+            ),
+            Self::TooManyConnections => {
+                f.write_str("the server has reached its limit of connections")
+            }
+            Self::Other => f.write_str("the server refused the connection"),
+        }
+    }
 }
 
 /// UDP packet representation with support for fragmentation.
@@ -542,7 +589,7 @@ mod tests {
     fn test_encode_decode_client_hello() {
         let original = ClientHello {
             version: PROTOCOL_VERSION,
-            secret: [0xab; 32],
+            proof: [0xab; 32],
             options: Bytes::from_static(b"opts"),
         };
         let bytes = encode(&original).unwrap();
@@ -554,12 +601,42 @@ mod tests {
     fn test_encode_decode_client_hello_empty_options() {
         let original = ClientHello {
             version: 1,
-            secret: [0u8; 32],
+            proof: [0u8; 32],
             options: Bytes::new(),
         };
         let bytes = encode(&original).unwrap();
         let decoded: ClientHello = decode(&bytes).unwrap();
         assert_eq!(decoded, original);
+    }
+
+    /// Other versions have to understand these messages as well.
+    #[test]
+    fn test_layout_of_authentication_messages() {
+        let hello = ClientHello {
+            version: 2,
+            proof: [0xab; 32],
+            options: Bytes::from_static(b"opts"),
+        };
+        let expected = [&[2][..], &[0xab; 32], &[4], b"opts"].concat();
+        assert_eq!(encode(&hello).unwrap(), expected);
+
+        let ok = ServerAuthResponse::Ok { proof: [0xcd; 32] };
+        let expected = [&[0][..], &[0xcd; 32]].concat();
+        assert_eq!(encode(&ok).unwrap(), expected);
+
+        for (refusal, expected) in [
+            (Refusal::Version(3), &[1, 0, 3][..]),
+            (Refusal::TooManyConnections, &[1, 1]),
+        ] {
+            let message = ServerAuthResponse::Err(refusal);
+            assert_eq!(encode(&message).unwrap(), expected);
+            assert_eq!(decode::<ServerAuthResponse>(expected).unwrap(), message);
+        }
+        // One that a later version has added, with details
+        assert_eq!(
+            decode::<ServerAuthResponse>(&[1, 100, 42]).unwrap(),
+            ServerAuthResponse::Err(Refusal::Other)
+        );
     }
 
     #[test]

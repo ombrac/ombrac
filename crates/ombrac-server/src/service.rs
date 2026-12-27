@@ -109,7 +109,7 @@ impl OmbracServer {
     /// if configuration is invalid or server setup fails.
     pub async fn build(config: Arc<ServiceConfig>) -> Result<Self> {
         let quic_config = quic_config(&config)?;
-        let secret = *blake3::hash(config.secret.as_bytes()).as_bytes();
+        let secret = ombrac::auth::derive_secret(&config.secret);
         let connection_config = Arc::new(config.connection.clone());
         for (field, limit) in [
             ("max_connections", connection_config.max_connections()),
