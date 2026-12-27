@@ -1,6 +1,6 @@
 # Tunnel benchmark, 2026-12-26, ombrac-quic: all results
 
-Every number behind [the report](../../docs/benchmarks.md). `ombrac` is this repository at `d2b7066`, `ombrac-tun` at `7f6e8af`, `ombrac-base` is v0.8.0. Printed by:
+Every number behind [the report](https://github.com/ombrac/ombrac/blob/v0.9.0/docs/benchmarks.md). `ombrac` is this repository at `d2b7066`, `ombrac-tun` at `7f6e8af`, `ombrac-base` is v0.8.0. Printed by:
 
 ```bash
 python3 benches/tunnel/run.py report benches/results/2026-12-26-ombrac-quic.jsonl
