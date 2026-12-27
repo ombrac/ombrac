@@ -93,13 +93,6 @@ sudo sysctl --system
 
 ## Server with Docker
 
-There is no published image. Build it from the repository:
-
-```bash
-git clone https://github.com/ombrac/ombrac && cd ombrac
-docker build --target ombrac-server -t ombrac-server .
-```
-
 Add the paths of the certificate to `/etc/ombrac/server.json`:
 
 ```json
@@ -118,12 +111,12 @@ docker run -d --name ombrac-server --restart unless-stopped \
   -p 443:443/udp \
   -v /etc/ombrac:/etc/ombrac:ro \
   -v /etc/letsencrypt:/etc/letsencrypt:ro \
-  ombrac-server -c /etc/ombrac/server.json
+  ghcr.io/ombrac/ombrac/ombrac-server:latest -c /etc/ombrac/server.json
 ```
 
 Mind the `/udp`, because Docker publishes TCP ports otherwise. After a renewal of the certificate, run `docker restart ombrac-server`. Set the [receive buffer](#receive-buffer) on the host.
 
-The target `ombrac-client` builds an image of the client.
+The client is available as `ghcr.io/ombrac/ombrac/ombrac-client`. Every release has a tag, such as `0.8.0`, for amd64 and arm64. To build the images yourself, run `docker build --target ombrac-server .` in the repository.
 
 ## Client with systemd
 

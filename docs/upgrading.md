@@ -2,7 +2,7 @@
 
 Replace both programs and restart them. Configuration files of older versions keep working.
 
-If you installed the archive, repeat the [installation](./getting-started.md#1-install), and run `sudo systemctl restart ombrac-server` or `ombrac-client`. `--version` shows what is installed.
+If you installed the archive, repeat the [installation](./getting-started.md#1-install), and run `sudo systemctl restart ombrac-server` or `ombrac-client`. With Docker, pull the new image and create the container again. `--version` shows what is installed.
 
 While Ombrac is below 1.0, a new minor version can change the behaviour. The changes that you may notice are listed here.
 
