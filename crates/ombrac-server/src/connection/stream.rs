@@ -21,7 +21,6 @@ use ombrac_transport::io::{RelayStats, is_clean_stream_close, relay};
 
 use crate::connection::dns;
 
-const MAX_CONCURRENT_CONNECTIONS: usize = 4096;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Head start of each address of a domain before the next one is tried.
@@ -35,11 +34,16 @@ pub(crate) struct StreamTunnel<C: Connection> {
 }
 
 impl<C: Connection> StreamTunnel<C> {
-    pub(crate) fn new(connection: Arc<C>, shutdown: CancellationToken, metrics: Metrics) -> Self {
+    pub(crate) fn new(
+        connection: Arc<C>,
+        shutdown: CancellationToken,
+        metrics: Metrics,
+        max_concurrent_streams: usize,
+    ) -> Self {
         Self {
             connection,
             shutdown,
-            semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
+            semaphore: Arc::new(Semaphore::new(max_concurrent_streams)),
             metrics,
         }
     }

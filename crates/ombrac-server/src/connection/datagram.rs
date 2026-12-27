@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use moka::future::Cache;
 use tokio::net::UdpSocket;
-use tokio::sync::Semaphore;
+use tokio::sync::{OnceCell, Semaphore};
 use tokio::task::AbortHandle;
+use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 #[cfg(feature = "tracing")]
 use tracing::Instrument;
@@ -24,11 +25,14 @@ use crate::connection::dns;
 
 // --- Resource Limits ---
 const MAX_SESSIONS: u64 = 8192;
-const MAX_CONCURRENT_HANDLERS: usize = 4096;
+const MAX_CACHED_DOMAINS: u64 = 8192;
 const MAX_UDP_RECV_BUFFER_SIZE: usize = 65535;
 
 // --- Timeouts & TTL ---
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(65);
+/// The cache only looks for idle sessions when it is used, or told to. Until
+/// then they would keep their sockets.
+const SESSION_CLEANUP_INTERVAL: Duration = Duration::from_secs(10);
 const DNS_CACHE_TTL: Duration = Duration::from_secs(300);
 const DATAGRAM_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -47,15 +51,16 @@ pub(crate) struct DatagramTunnel<C: Connection> {
 }
 
 pub(crate) struct DatagramSession {
-    socket: Arc<UdpSocket>,
-    upstream_bytes: Arc<AtomicU64>,
+    // One socket per address family, opened for the first packet that needs it.
+    ipv4: OnceCell<SessionSocket>,
+    ipv6: OnceCell<SessionSocket>,
+    upstream_bytes: AtomicU64,
     // These three fields are only read from the eviction listener under the
     // `tracing` feature for end-of-session logging. Suppress the warning when
     // the feature is off rather than #[cfg]-gating the fields themselves —
     // it keeps the constructor compatible across feature combinations.
     #[cfg_attr(not(feature = "tracing"), allow(dead_code))]
     downstream_bytes: Arc<AtomicU64>,
-    abort_handle: AbortHandle,
     #[cfg_attr(not(feature = "tracing"), allow(dead_code))]
     destination: Address,
     #[cfg_attr(not(feature = "tracing"), allow(dead_code))]
@@ -63,21 +68,57 @@ pub(crate) struct DatagramSession {
 }
 
 impl DatagramSession {
+    fn new(destination: Address) -> Self {
+        Self {
+            ipv4: OnceCell::new(),
+            ipv6: OnceCell::new(),
+            upstream_bytes: AtomicU64::new(0),
+            downstream_bytes: Arc::default(),
+            destination,
+            created_at: Instant::now(),
+        }
+    }
+
+    /// Where the socket that can reach `dest` is, or will be.
+    fn socket_for(&self, dest: SocketAddr) -> &OnceCell<SessionSocket> {
+        match dest {
+            SocketAddr::V4(_) => &self.ipv4,
+            SocketAddr::V6(_) => &self.ipv6,
+        }
+    }
+
     fn count_upstream(&self, data: &Bytes) {
         self.upstream_bytes
             .fetch_add(data.len() as u64, Ordering::Relaxed);
     }
 }
 
+/// A socket of a session, and the task that reads from it.
+struct SessionSocket {
+    socket: Arc<UdpSocket>,
+    downstream: AbortHandle,
+}
+
+impl Drop for SessionSocket {
+    fn drop(&mut self) {
+        self.downstream.abort();
+    }
+}
+
 impl<C: Connection> DatagramTunnel<C> {
-    pub(crate) fn new(connection: Arc<C>, shutdown: CancellationToken, metrics: Metrics) -> Self {
+    pub(crate) fn new(
+        connection: Arc<C>,
+        shutdown: CancellationToken,
+        metrics: Metrics,
+        max_concurrent_handlers: usize,
+    ) -> Self {
         Self {
             connection,
             shutdown,
             sessions: Self::create_session_cache(metrics.clone()),
             dns_cache: Self::create_dns_cache(),
             reassembler: Arc::new(UdpReassembler::default()),
-            semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_HANDLERS)),
+            semaphore: Arc::new(Semaphore::new(max_concurrent_handlers)),
             metrics,
         }
     }
@@ -87,8 +128,6 @@ impl<C: Connection> DatagramTunnel<C> {
             .max_capacity(MAX_SESSIONS)
             .time_to_idle(SESSION_IDLE_TIMEOUT)
             .eviction_listener(move |session_id, session: Arc<DatagramSession>, _cause| {
-                session.abort_handle.abort();
-
                 let c = metrics.counters();
                 c.udp_sessions_closed.fetch_add(1, Ordering::Relaxed);
                 c.bytes_rx.fetch_add(
@@ -116,7 +155,10 @@ impl<C: Connection> DatagramTunnel<C> {
     }
 
     fn create_dns_cache() -> Cache<Bytes, IpAddr> {
-        Cache::builder().time_to_idle(DNS_CACHE_TTL).build()
+        Cache::builder()
+            .max_capacity(MAX_CACHED_DOMAINS)
+            .time_to_idle(DNS_CACHE_TTL)
+            .build()
     }
 
     /// Main loop to accept incoming datagrams from the client connection.
@@ -127,13 +169,18 @@ impl<C: Connection> DatagramTunnel<C> {
         // the sessions here instead of leaving that to the last of them.
         tunnel.shutdown.cancel();
         tunnel.sessions.invalidate_all();
+        tunnel.sessions.run_pending_tasks().await;
         result
     }
 
     async fn run(self: &Arc<Self>) -> io::Result<()> {
+        let mut cleanup = tokio::time::interval(SESSION_CLEANUP_INTERVAL);
+        cleanup.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
         loop {
             tokio::select! {
                 _ = self.shutdown.cancelled() => break,
+                _ = cleanup.tick() => self.sessions.run_pending_tasks().await,
                 result = self.connection.read_datagram() => {
                     match result {
                         Ok(packet_bytes) => {
@@ -180,14 +227,16 @@ impl<C: Connection> DatagramTunnel<C> {
         // keeps them in order and costs no task for each of them.
         if let Some(session) = self.sessions.get(&session_id).await
             && let Some(dest) = cached_addr(&self.dns_cache, &address).await
+            && let Some(SessionSocket { socket, .. }) = session.socket_for(dest).get()
         {
             session.count_upstream(&data);
-            match session.socket.try_send_to(&data, dest) {
+            match socket.try_send_to(&data, dest) {
                 Ok(_) => return Ok(()),
                 // The socket buffer is full, so wait for space in a task.
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let socket = Arc::clone(socket);
                     self.spawn_limited(async move {
-                        if let Err(_err) = session.socket.send_to(&data, dest).await {
+                        if let Err(_err) = socket.send_to(&data, dest).await {
                             warn!("Failed to send udp packet to {address}: {_err}");
                         }
                     })
@@ -202,24 +251,24 @@ impl<C: Connection> DatagramTunnel<C> {
         // does not hold up the packets of other sessions.
         let tunnel = Arc::clone(self);
         self.spawn_limited(async move {
-            let session = match tunnel.get_or_create_session(session_id, &address).await {
-                Ok(session) => session,
-                Err(_e) => {
-                    warn!("Failed to get or create session: {_e}");
+            let dest = match lookup_host(&tunnel.dns_cache, &address).await {
+                Ok(dest) => dest,
+                Err(_err) => {
+                    warn!("Failed to resolve DNS for {address}: {_err}");
                     return; // Drop packet on error
                 }
             };
-            session.count_upstream(&data);
-
-            match lookup_host(&tunnel.dns_cache, &address).await {
-                Ok(dest_addr) => {
-                    if let Err(_err) = session.socket.send_to(&data, dest_addr).await {
-                        warn!("Failed to send udp packet to {address}: {_err}");
-                    }
-                }
+            let session = tunnel.get_or_create_session(session_id, &address).await;
+            let socket = match tunnel.get_or_open_socket(session_id, &session, dest).await {
+                Ok(socket) => socket,
                 Err(_err) => {
-                    warn!("Failed to resolve DNS for {address}: {_err}");
+                    warn!("Failed to open a udp socket: {_err}");
+                    return;
                 }
+            };
+            session.count_upstream(&data);
+            if let Err(_err) = socket.send_to(&data, dest).await {
+                warn!("Failed to send udp packet to {address}: {_err}");
             }
         })
         .await;
@@ -246,48 +295,47 @@ impl<C: Connection> DatagramTunnel<C> {
     }
 
     /// Retrieves an existing session or creates a new one.
-    /// A new session involves creating a UDP socket and spawning a downstream loop.
     async fn get_or_create_session(
         &self,
         session_id: u64,
         dest_addr: &Address,
-    ) -> io::Result<Arc<DatagramSession>> {
+    ) -> Arc<DatagramSession> {
         self.sessions
-            .try_get_with(session_id, async {
-                let bind_addr = match lookup_host(&self.dns_cache, dest_addr).await? {
-                    SocketAddr::V4(_) => "0.0.0.0:0",
-                    SocketAddr::V6(_) => "[::]:0",
-                };
-
-                // Retry UDP socket binding with exponential backoff
-                let new_socket = Arc::new(Self::bind_udp_socket_with_retry(bind_addr).await?);
-                let upstream_bytes = Arc::new(AtomicU64::new(0));
-                let downstream_bytes = Arc::new(AtomicU64::new(0));
-
-                let abort_handle = self.spawn_downstream_loop(
-                    session_id,
-                    new_socket.clone(),
-                    downstream_bytes.clone(),
-                );
-
+            .get_with(session_id, async {
                 self.metrics
                     .counters()
                     .udp_sessions_opened
                     .fetch_add(1, Ordering::Relaxed);
-
-                let session = DatagramSession {
-                    socket: new_socket,
-                    abort_handle,
-                    upstream_bytes,
-                    downstream_bytes,
-                    created_at: Instant::now(),
-                    destination: dest_addr.clone(),
-                };
-
-                Ok::<_, io::Error>(Arc::new(session))
+                Arc::new(DatagramSession::new(dest_addr.clone()))
             })
             .await
-            .map_err(io::Error::other)
+    }
+
+    /// Retrieves the socket of a session that can reach `dest`. A new one gets
+    /// a task that sends what it receives to the client.
+    async fn get_or_open_socket<'a>(
+        &self,
+        session_id: u64,
+        session: &'a DatagramSession,
+        dest: SocketAddr,
+    ) -> io::Result<&'a UdpSocket> {
+        let opened = session
+            .socket_for(dest)
+            .get_or_try_init(|| async {
+                let bind_addr = match dest {
+                    SocketAddr::V4(_) => "0.0.0.0:0",
+                    SocketAddr::V6(_) => "[::]:0",
+                };
+                let socket = Arc::new(Self::bind_udp_socket_with_retry(bind_addr).await?);
+                let downstream = self.spawn_downstream_loop(
+                    session_id,
+                    socket.clone(),
+                    session.downstream_bytes.clone(),
+                );
+                Ok::<_, io::Error>(SessionSocket { socket, downstream })
+            })
+            .await?;
+        Ok(&opened.socket)
     }
 
     /// Binds a UDP socket with retry logic to handle transient resource exhaustion.

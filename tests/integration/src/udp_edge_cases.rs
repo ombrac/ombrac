@@ -157,6 +157,34 @@ async fn test_udp_domain_name_resolution() -> io::Result<()> {
     Ok(())
 }
 
+/// One session reaches destinations of both address families, as one socket of an
+/// application does.
+#[tokio::test]
+#[ntest::timeout(30000)]
+async fn test_udp_session_with_both_address_families() -> io::Result<()> {
+    let (client, _shutdown_tx, _) = setup_test_env().await;
+    let mut udp_session = client.open_associate();
+
+    for bind_addr in ["127.0.0.1:0", "[::1]:0"] {
+        let target = UdpSocket::bind(bind_addr).await?;
+        let target_addr = target.local_addr()?;
+        udp_session
+            .send_to(bytes::Bytes::from_static(b"hello"), target_addr.into())
+            .await?;
+
+        let mut buf = [0u8; 1024];
+        let (len, from) = target.recv_from(&mut buf).await?;
+        assert_eq!(&buf[..len], b"hello");
+        target.send_to(b"answer", from).await?;
+
+        let (response, source) = udp_session.recv_from().await.unwrap();
+        assert_eq!(&response[..], b"answer");
+        assert_eq!(source, target_addr.into());
+    }
+
+    Ok(())
+}
+
 /// Test UDP with invalid domain name
 #[tokio::test]
 #[ntest::timeout(30000)]

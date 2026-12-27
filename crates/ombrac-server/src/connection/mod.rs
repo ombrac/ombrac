@@ -38,6 +38,7 @@ pub struct ClientConnectionProcessor<C: Connection> {
     transport_connection: Arc<C>,
     shutdown_token: CancellationToken,
     metrics: Metrics,
+    config: Arc<ConnectionConfig>,
 }
 
 impl<C: Connection> ClientConnectionProcessor<C> {
@@ -74,6 +75,7 @@ impl<C: Connection> ClientConnectionProcessor<C> {
             transport_connection,
             shutdown_token: CancellationToken::new(),
             metrics: metrics.clone(),
+            config,
         };
 
         processor.run_tunnel_loops().await;
@@ -278,7 +280,12 @@ impl<C: Connection> ClientConnectionProcessor<C> {
 
         let connection = Arc::clone(&self.transport_connection);
         let shutdown = self.shutdown_token.child_token();
-        let tunnel = StreamTunnel::new(connection, shutdown, self.metrics.clone());
+        let tunnel = StreamTunnel::new(
+            connection,
+            shutdown,
+            self.metrics.clone(),
+            self.config.max_concurrent_streams(),
+        );
 
         #[cfg(not(feature = "tracing"))]
         let handle = tokio::spawn(tunnel.accept_loop());
@@ -294,7 +301,12 @@ impl<C: Connection> ClientConnectionProcessor<C> {
 
         let connection = Arc::clone(&self.transport_connection);
         let shutdown = self.shutdown_token.child_token();
-        let tunnel = DatagramTunnel::new(connection, shutdown, self.metrics.clone());
+        let tunnel = DatagramTunnel::new(
+            connection,
+            shutdown,
+            self.metrics.clone(),
+            self.config.max_concurrent_datagrams(),
+        );
 
         #[cfg(not(feature = "tracing"))]
         let handle = tokio::spawn(tunnel.accept_loop());

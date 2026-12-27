@@ -14,6 +14,9 @@ mod udp_edge_cases;
 mod endpoint_error_handling;
 
 #[cfg(test)]
+mod configuration;
+
+#[cfg(test)]
 mod ombrac_service;
 
 #[cfg(test)]
