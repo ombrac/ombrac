@@ -12,6 +12,11 @@ These changes are on the main branch and not released yet.
 
 **Client and server.** The protocol has not changed. Clients and servers of v0.7.13, v0.8.0 and this version work with each other.
 
+**Removed**
+
+- The TUN device of the client. The settings in `endpoint.tun` and the `--tun-*`, `--fake-dns` and `--disable-udp-443` options are gone. To carry the traffic of a whole computer, use a [program for that](./getting-started.md#7-use-it) together with the SOCKS5 proxy.
+- The C interface of client and server (`ombrac_client.h` and `ombrac_server.h`), and with it the XCFramework for iOS. The [Rust library](./library.md) stays.
+
 **Things that can stop a program from starting**
 
 - `bind` of the client had no effect before. Now it has, and an address that the computer does not have is an error.

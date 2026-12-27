@@ -22,10 +22,9 @@ Responses travel back through the same tunnel, making the connection full-duplex
 
 - TLS 1.3 encryption with optional mutual TLS — secure by default
 - BBR congestion control, stream multiplexing, 0-RTT fast reconnect
-- SOCKS5, HTTP/HTTPS proxy, and TUN device endpoints
+- SOCKS5 and HTTP/HTTPS proxy endpoints
 - UDP tunneling over QUIC datagrams
 - Automatic reconnect, configurable idle timeouts, SIGTERM-aware shutdown
-- C FFI interface for iOS/Android embedding
 
 ## Installation
 
@@ -74,10 +73,9 @@ curl --proxy socks5h://127.0.0.1:1080 https://api.ipify.org
 
 - [Getting Started](./docs/getting-started.md): from the installation to the first website
 - [Deployment](./docs/deployment.md): systemd, Docker, certificate renewal, client certificates and security
-- [TUN Device](./docs/tun.md): send the traffic of a whole computer through the tunnel
-- [Embedding](./docs/embedding.md): use the client in an application, through C or Rust
 - [Troubleshooting](./docs/troubleshooting.md): error messages and what to do about them
 - [Upgrading](./docs/upgrading.md): what changes between versions
+- [Rust Library](./docs/library.md): use the client in another program
 
 **Reference**
 

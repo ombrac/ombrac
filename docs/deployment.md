@@ -142,7 +142,7 @@ WantedBy=multi-user.target
 
 `Restart=always` matters here. A client that can't reach the server when it starts gives up after 10 seconds. Later on it reconnects by itself.
 
-If the configuration has a `ca_cert`, give it an absolute path to a file that everybody can read. For the TUN device the service needs more, see [TUN Device](./tun.md#as-a-service).
+If the configuration has a `ca_cert`, give it an absolute path to a file that everybody can read.
 
 ## Client certificates
 

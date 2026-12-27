@@ -18,7 +18,7 @@ The client connects before it opens its proxies, and ends if that fails.
 | `peer doesn't support any known protocol` | `alpn_protocols` differs between the two sides |
 | `failed to lookup address information` | The name of the server can't be resolved |
 | `invalid server address` | The port is missing in `server` |
-| `no endpoints were configured or enabled` | Set at least one of `socks`, `http` and `tun` in `endpoint` |
+| `no endpoints were configured or enabled` | Set `socks`, `http` or both in `endpoint` |
 | `failed to load configuration: …` | The message names the line and the column. JSON allows no comma after the last entry, and no comments |
 | `warning: unknown field '…'` | The name is misspelt or in the wrong section, and has no effect |
 
@@ -42,17 +42,8 @@ The client connects before it opens its proxies, and ends if that fails.
 **`the SOCKS endpoint shut down due to an error: Address already in use`**
 Another program uses the port. The client goes on without this proxy.
 
-**`the TUN endpoint shut down due to an error: … Permission denied`**
-The client needs [more rights](./tun.md#configuration) to create the device.
-
-**The TUN device is there, but traffic goes past it**
-The client does not set routes, see [Routes and DNS](./tun.md#routes-and-dns).
-
 **A website does not load, and curl says `Connection reset by peer` or `Empty reply from server`**
 The server could not reach the destination. The client logs why, such as `Connection refused` or `dns resolution failed`. With [fast open](./configuration.md#fast-open) an application is told too late for a proper error. To see one, set `endpoint.fast_open` to `false`.
-
-**`skipping private/reserved address`**
-An application wants to reach a private address through the TUN device. See [Private addresses](./tun.md#how-it-behaves).
 
 **`connection lost, attempting to reconnect`**
 The server was restarted or the network has changed. The client connects again when it is needed, see [Reconnecting](./configuration.md#reconnecting).
@@ -60,7 +51,6 @@ The server was restarted or the network has changed. The client connects again w
 ## It is slow
 
 - **`the system limits the udp receive buffer`** in a log: allow a larger one, see [Receive buffer](./deployment.md#receive-buffer).
-- **Only HTTP/3 is slow** through the TUN device: set `disable_udp_443` to `true`.
 - **One CPU of the server is busy** with a single client: that is its limit, see [Workers](./configuration.md#workers).
 - **Other tunnels are faster**: compare with the [Benchmark Report](./benchmarks.md), and open an issue with the round trip time, the bandwidth and the packet loss of your link.
 

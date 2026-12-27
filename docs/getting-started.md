@@ -156,10 +156,11 @@ The second answer has to be the address of your server.
 | Command line | `export https_proxy=http://127.0.0.1:8080 http_proxy=http://127.0.0.1:8080` |
 | curl | `--proxy socks5h://127.0.0.1:1080`. With `socks5h` the server looks up the name, with `socks5` your computer does |
 
+For applications without proxy settings, there are programs that create a network device and pass its traffic to a SOCKS5 proxy, such as [hev-socks5-tunnel](https://github.com/heiher/hev-socks5-tunnel) and [tun2socks](https://github.com/xjasonlyu/tun2socks). Their routes have to leave out the address of your server.
+
 The proxies ask for no password. Leave them on `127.0.0.1`, unless everybody in your network may use them.
 
 ## Next steps
 
 - Keep the server running and renew its certificate: [Deployment](./deployment.md)
-- Send all traffic of a computer through the tunnel, also of applications without proxy settings: [TUN Device](./tun.md)
 - All settings: [Configuration Reference](./configuration.md)
