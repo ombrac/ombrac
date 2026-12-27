@@ -38,7 +38,7 @@ thiserror = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 async-channel = { workspace = true, features = ["std"] }
 auto_impl = { workspace = true }
-ombrac-quic = { workspace = true, optional = true }
+ombrac-quic = { workspace = true, features = ["bloom", "runtime-tokio", "rustls-aws-lc-rs"], optional = true }
 rustls = { workspace = true, optional = true }
 aws-lc-rs = { workspace = true, features = ["bindgen"], optional = true }
 webpki-roots = { workspace = true, optional = true }
