@@ -116,7 +116,7 @@ docker run -d --name ombrac-server --restart unless-stopped \
 
 Mind the `/udp`, because Docker publishes TCP ports otherwise. After a renewal of the certificate, run `docker restart ombrac-server`. Set the [receive buffer](#receive-buffer) on the host.
 
-The client is available as `ghcr.io/ombrac/ombrac/ombrac-client`. Every release has a tag, such as `0.8.0`, for amd64 and arm64. To build the images yourself, run `docker build --target ombrac-server .` in the repository.
+The client is available as `ghcr.io/ombrac/ombrac/ombrac-client`. Every release has a tag, such as `0.9.0`, for amd64 and arm64. To build the images yourself, run `docker build --target ombrac-server .` in the repository.
 
 ## Client with systemd
 

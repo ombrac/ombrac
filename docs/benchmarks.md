@@ -1,6 +1,6 @@
 # Benchmark Report
 
-How fast ombrac is next to Hysteria 2, TUIC and shadowsocks, and next to its last release. Measured on 26 December 2026 with 684 runs, mostly over five networks: a LAN and four emulated links. None of them failed.
+How fast ombrac is next to Hysteria 2, TUIC and shadowsocks, and next to its release v0.8.0. Measured on 26 December 2026 with 684 runs, mostly over five networks: a LAN and four emulated links. None of them failed.
 
 > **Read this first.** Everything ran on one 4-core cloud VM, with the client, the server, the load generator and the network emulator competing for the same cores. The numbers show how the tunnels compare on this machine. They do not predict the speed of a real connection, and nothing here was measured on the Internet.
 
@@ -31,7 +31,7 @@ How fast ombrac is next to Hysteria 2, TUIC and shadowsocks, and next to its las
 | Name | Version | Notes |
 |---|---|---|
 | ombrac | Commit `d2b7066` | Default settings, SOCKS5 |
-| ombrac v0.8.0 | `1f36702` | The last release. Differs from it only in the version number |
+| ombrac v0.8.0 | `1f36702` | The release before v0.9.0. The commit differs from it only in the version number |
 | Hysteria 2 | 2.13.0 | No bandwidth set, so it uses BBR and not Brutal |
 | TUIC | sing-box 1.14.11 | With BBR. The default is Cubic, see below |
 | shadowsocks | shadowsocks-rust 1.25.0 | `2022-blake3-aes-128-gcm` over TCP |
