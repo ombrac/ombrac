@@ -73,7 +73,9 @@ impl Config {
             (certs, key)
         };
 
-        let config_builder = rustls::ServerConfig::builder();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config_builder = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])?;
 
         let mut tls_config = if let Some(ca_path) = &self.root_ca_path {
             // Enable mTLS, Client auth
@@ -81,9 +83,12 @@ impl Config {
             let ca_certs = super::load_certificates(ca_path)?;
             ca_store.add_parsable_certificates(ca_certs);
 
-            let verifier = rustls::server::WebPkiClientVerifier::builder(ca_store.into())
-                .build()
-                .map_err(io::Error::other)?;
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                ca_store.into(),
+                provider,
+            )
+            .build()
+            .map_err(io::Error::other)?;
 
             config_builder
                 .with_client_cert_verifier(verifier)

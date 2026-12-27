@@ -7,7 +7,7 @@ use rustls::{
     self, CipherSuite,
     client::danger::ServerCertVerifier,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
-    quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Suite, Version},
+    quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Space, Suite, Version},
 };
 
 use crate::proto::{
@@ -15,6 +15,7 @@ use crate::proto::{
     crypto::{
         self, CryptoError, ExportKeyingMaterialError, HeaderKey, KeyPair, Keys, UnsupportedVersion,
     },
+    packet::SpaceId,
     transport_parameters::TransportParameters,
 };
 
@@ -90,8 +91,13 @@ impl crypto::Session for TlsSession {
         self.inner.is_handshaking()
     }
 
-    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
-        self.inner.read_hs(buf).map_err(|e| {
+    fn read_handshake(&mut self, space: SpaceId, buf: &[u8]) -> Result<bool, TransportError> {
+        let space = match space {
+            SpaceId::Initial => Space::Initial,
+            SpaceId::Handshake => Space::Handshake,
+            SpaceId::Data => Space::ApplicationData,
+        };
+        self.inner.read_hs_in_space(buf, space).map_err(|e| {
             if let Some(alert) = self.inner.alert() {
                 TransportError {
                     code: TransportErrorCode::crypto(alert.into()),
@@ -544,7 +550,13 @@ pub(crate) fn initial_suite_from_provider(
 }
 
 pub(crate) fn configured_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    #[allow(unused_mut)]
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    // The tests count packets. A ClientHello with a post-quantum key takes two.
+    #[cfg(test)]
+    provider
+        .kx_groups
+        .retain(|group| group.name() == rustls::NamedGroup::X25519);
     Arc::new(provider)
 }
 

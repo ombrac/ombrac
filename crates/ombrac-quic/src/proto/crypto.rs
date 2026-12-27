@@ -13,7 +13,7 @@ use std::{any::Any, str, sync::Arc};
 use bytes::BytesMut;
 
 use crate::proto::{
-    ConnectError, Side, TransportError, shared::ConnectionId,
+    ConnectError, Side, TransportError, packet::SpaceId, shared::ConnectionId,
     transport_parameters::TransportParameters,
 };
 
@@ -52,13 +52,15 @@ pub trait Session: Send + Sync + 'static {
 
     /// Read bytes of handshake data
     ///
-    /// This should be called with the contents of `CRYPTO` frames. If it returns `Ok`, the
+    /// This should be called with the contents of `CRYPTO` frames and the space of the packets
+    /// that they arrived in. No handshake message may span several of them, or an attacker could
+    /// put unauthenticated data in front of what the peer sends. If it returns `Ok`, the
     /// caller should call `write_handshake()` to check if the crypto protocol has anything
     /// to send to the peer. This method will only return `true` the first time that
     /// handshake data is available. Future calls will always return false.
     ///
     /// On success, returns `true` iff `self.handshake_data()` has been populated.
-    fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError>;
+    fn read_handshake(&mut self, space: SpaceId, buf: &[u8]) -> Result<bool, TransportError>;
 
     /// The peer's QUIC transport parameters
     ///
