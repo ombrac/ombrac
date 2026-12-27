@@ -11,7 +11,10 @@ The client connects before it opens its proxies, and ends if that fails.
 | Message | Reason |
 |---------|--------|
 | `client authentication timed out after 10s` | No answer from the server, see [below](#no-answer-from-the-server) |
-| `the server closed the connection during authentication` | The secrets differ, or the versions do not fit together, see [Upgrading](./upgrading.md). The log of the server says which. With `m-tls` on the server, it can also be a client without a certificate |
+| `the server closed the connection during authentication` | The secrets differ, or one side is v0.8.0 or older, see [Upgrading](./upgrading.md). The log of the server says more. With `m-tls` on the server, it can also be a client without a certificate |
+| `the server speaks version … of the protocol` | Update the older side, see [Upgrading](./upgrading.md) |
+| `the server has reached its limit of connections` | Raise `connection.max_connections` of the server |
+| `this is not the server` | Whoever answered does not know the secret. Check the address in `server` |
 | `invalid peer certificate: UnknownIssuer` | The certificate does not come from a public CA. Set `ca_cert` to the certificate of your own CA, or to the one of the server if it is self-signed. The CAs of your system are not used |
 | `certificate not valid for name "…"` | The certificate is for another name than the one in `server`. Connect to the name that the message lists, or set `server_name` to it |
 | `invalid peer certificate: Expired` | Renew the certificate and restart the server. Check the clock of the client too |

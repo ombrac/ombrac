@@ -1,6 +1,6 @@
 # Upgrading
 
-Replace both programs and restart them. Configuration files of older versions keep working.
+Replace the client and the server, and restart them. The sections below say whether old and new versions work together, and which settings have changed.
 
 If you installed the archive, repeat the [installation](./getting-started.md#1-install), and run `sudo systemctl restart ombrac-server` or `ombrac-client`. With Docker, pull the new image and create the container again. `--version` shows what is installed.
 
@@ -10,7 +10,7 @@ While Ombrac is below 1.0, a new minor version can change the behaviour. The cha
 
 These changes are on the main branch and not released yet.
 
-**Client and server.** The protocol has not changed. Clients and servers of v0.7.13, v0.8.0 and this version work with each other.
+**Update client and server together.** The protocol has changed to version 2, and clients and servers of v0.8.0 and older can't connect to newer ones or the other way round. If only one side is new, the client says `the server closed the connection during authentication`. Configuration files can stay as they are, apart from the removed settings.
 
 **Removed**
 
@@ -25,6 +25,9 @@ These changes are on the main branch and not released yet.
 
 **Things that behave differently**
 
+- The secret is not sent any more. Client and server prove to each other that they know it, see [Secret](./configuration.md#secret).
+- `zero_rtt` had no effect before. Now it has, and it is on: a client that reconnects gets its first answer sooner. See [0-RTT](./configuration.md#0-rtt) for the one case in which you may want to turn it off.
+- UDP packets of up to 1280 bytes arrive on every link. Before, they were dropped where the MTU was too small.
 - [Fast open](./configuration.md#fast-open) is on. If a domain can't be reached, applications behind the SOCKS5 and HTTP proxies see a connection that is reset instead of an error. Set `endpoint.fast_open` to `false` for the old behaviour.
 - The server uses one thread per CPU. Set `transport.workers` to change it.
 - The flow-control windows are upper limits now, and grow when a link needs it. On long and fast links this takes more memory than before, see [Flow-control windows](./configuration.md#flow-control-windows).
