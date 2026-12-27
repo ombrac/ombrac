@@ -4,13 +4,10 @@ pub mod connection;
 #[cfg(any(
     feature = "endpoint-default",
     feature = "endpoint-socks",
-    feature = "endpoint-http",
-    feature = "endpoint-tun"
+    feature = "endpoint-http"
 ))]
 pub mod endpoint;
-#[cfg(feature = "ffi")]
-pub mod ffi;
-#[cfg(feature = "tracing")]
+#[cfg(feature = "binary")]
 pub mod logging;
 pub mod service;
 

@@ -40,7 +40,7 @@ The price is that a failure arrives late. If the server cannot reach the destina
 
 This applies only to destinations given as a domain name. Applications that pass an IP address may be trying several addresses at once, and need to know which one answers, so they always wait for the server. To wait in every case, set `endpoint.fast_open` to `false`.
 
-Two endpoints have no choice, whatever this setting says. A plain HTTP request through the HTTP proxy is sent on at once, and gets a `503` answer if that fails. Applications behind the TUN device are connected to the client itself, so they always see a failure as a reset.
+A plain HTTP request through the HTTP proxy is always sent on at once, whatever this setting says, and gets a `503` answer if that fails.
 
 ## Reconnecting
 
@@ -58,7 +58,7 @@ Use `transport.workers` to leave CPUs to other programs.
 
 ## UDP packet size
 
-A UDP packet travels in a single QUIC packet, so it has to fit into one. Larger ones are dropped, as in a network with a smaller MTU, and the application is expected to send less at a time. On a link with the usual MTU of 1500 bytes there is room for about 1350 bytes. On links with a smaller MTU there is less, and QUIC inside the tunnel, which needs 1200 bytes, may not work. Browsers then use TCP. To save them the attempt, set `tun.disable_udp_443`.
+A UDP packet travels in a single QUIC packet, so it has to fit into one. Larger ones are dropped, as in a network with a smaller MTU, and the application is expected to send less at a time. On a link with the usual MTU of 1500 bytes there is room for about 1350 bytes. On links with a smaller MTU there is less, and QUIC inside the tunnel, which needs 1200 bytes, may not work. Browsers then use TCP.
 
 ## UDP receive buffer
 
@@ -152,14 +152,7 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
   "endpoint": {
     "socks": "127.0.0.1:1080",
     "http": "127.0.0.1:8080",
-    "fast_open": true,
-    "tun": {
-      "tun_ipv4": "10.0.0.1/8",
-      "tun_ipv6": "fd00::1/8",
-      "tun_mtu": 1500,
-      "fake_dns": "198.18.0.0/16",
-      "disable_udp_443": false
-    }
+    "fast_open": true
   },
   "transport": {
     "tls_mode": "tls",
@@ -190,11 +183,6 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
 | `socks` | string | Bind address for SOCKS5 proxy | |
 | `http` | string | Bind address for HTTP/HTTPS proxy | |
 | `fast_open` | bool | Don't wait for the server when the destination is a domain; see [Fast open](#fast-open) | `true` |
-| `tun.tun_ipv4` | string | IPv4 address/subnet for the TUN device (CIDR) | |
-| `tun.tun_ipv6` | string | IPv6 address/subnet for the TUN device (CIDR) | |
-| `tun.tun_mtu` | integer | MTU for the TUN device | `1500` |
-| `tun.fake_dns` | string | IPv4 pool for the built-in fake DNS server (CIDR) | `198.18.0.0/16` |
-| `tun.disable_udp_443` | bool | Disable UDP traffic to port 443 | `false` |
 
 **`transport`**
 
