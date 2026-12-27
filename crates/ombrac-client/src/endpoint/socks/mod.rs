@@ -340,7 +340,9 @@ async fn udp_relay_loop(
                     Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
                         warn!("socks: dropping oversized udp datagram: {err}");
                     }
-                    Err(err) => return Err(err),
+                    // The tunnel is down. It may be back for the next packet, and
+                    // most applications don't open another association.
+                    Err(err) => warn!("socks: failed to send udp packet to the tunnel: {err}"),
                 }
             }
         }

@@ -35,6 +35,9 @@ mod e2e_real_transport;
 mod endpoint_http;
 
 #[cfg(test)]
+mod reconnect;
+
+#[cfg(test)]
 mod tls_modes;
 
 #[cfg(test)]

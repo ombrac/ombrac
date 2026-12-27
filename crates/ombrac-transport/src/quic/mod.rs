@@ -270,7 +270,10 @@ impl From<ConnectionError> for io::Error {
                         io::ErrorKind::ConnectionReset
                     }
                     TimedOut => io::ErrorKind::TimedOut,
-                    _ => io::ErrorKind::Other,
+                    // The connection is gone as well, and a new one may work.
+                    VersionMismatch | TransportError(_) | CidsExhausted => {
+                        io::ErrorKind::ConnectionAborted
+                    }
                 };
                 io::Error::new(kind, error)
             }

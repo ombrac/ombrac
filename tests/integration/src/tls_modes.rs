@@ -35,11 +35,11 @@ fn random_secret() -> Secret {
 }
 
 /// Owned PKI on disk; files are cleaned up on drop.
-struct PkiPaths {
+pub(crate) struct PkiPaths {
     dir: PathBuf,
-    ca_cert: PathBuf,
-    server_cert: PathBuf,
-    server_key: PathBuf,
+    pub(crate) ca_cert: PathBuf,
+    pub(crate) server_cert: PathBuf,
+    pub(crate) server_key: PathBuf,
     client_cert: PathBuf,
     client_key: PathBuf,
 }
@@ -56,7 +56,7 @@ static PKI_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Generates a fresh CA + server cert (for localhost / 127.0.0.1) + client cert,
 /// all written to a temporary directory. Returns absolute paths suitable for
 /// passing into `QuicClientCfg::root_ca_path` / `QuicServerCfg::tls_cert_key_paths`.
-fn generate_pki() -> PkiPaths {
+pub(crate) fn generate_pki() -> PkiPaths {
     use rcgen::string::Ia5String;
     use rcgen::{
         BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType,

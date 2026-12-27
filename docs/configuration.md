@@ -42,6 +42,14 @@ This applies only to destinations given as a domain name. Applications that pass
 
 Two endpoints have no choice, whatever this setting says. A plain HTTP request through the HTTP proxy is sent on at once, and gets a `503` answer if that fails. Applications behind the TUN device are connected to the client itself, so they always see a failure as a reset.
 
+## Reconnecting
+
+A client that has lost its server tries again when it is needed, at first after a second and later every 10 seconds. If `server` is a domain, it is looked up again each time, so the server may move to another address. An address that works is kept, even if DNS lists others before it.
+
+A server that was restarted does not know its clients any more. It tells them so as soon as they send something, and they connect again at once. This needs the same `tls_key` as before the restart. With `insecure` the key is a new one each time, and clients only notice after the `idle_timeout`.
+
+Servers that share a `tls_key` must not be reachable at the same address. Each of them would end the connections of the others.
+
 ## Workers
 
 The server runs one thread per CPU, and each connection stays on one of them. The threads have a UDP socket each, all on the same port, and the system spreads the clients over them. A single client therefore uses at most one CPU on the server, or a little more with the work of the system. Only Linux and Android can share a port like this. On other systems there is one thread for all clients.

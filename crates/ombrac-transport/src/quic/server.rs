@@ -7,11 +7,11 @@ use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use ombrac_macros::{debug, error, warn};
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::sync::watch;
 
 use super::error::{Error, Result};
-use super::route::{Route, RoutedSocket};
+use super::route::{CidGenerator, CidKey, Route, RoutedSocket};
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -40,14 +40,38 @@ impl Config {
         self.transport_config = Arc::new(config.0)
     }
 
-    fn build_endpoint_config(&self) -> Result<ombrac_quic::EndpointConfig> {
-        Ok(ombrac_quic::EndpointConfig::default())
+    /// Builds the configuration of every endpoint, and the key for their
+    /// connection IDs.
+    ///
+    /// The keys come from the private key of the server, so that they stay the
+    /// same after a restart. A server that was killed can't say goodbye to its
+    /// clients. With the old keys it recognizes their packets, and answers with
+    /// a reset that they believe. Otherwise they would wait for the timeout.
+    ///
+    /// The shared secret is no source for this, as every client knows it and
+    /// could end the connections of others.
+    fn build_endpoint_config(
+        identity: &Identity,
+        workers: u8,
+    ) -> (ombrac_quic::EndpointConfig, CidKey) {
+        use aws_lc_rs::hmac::{HMAC_SHA256, Key, sign};
+
+        let source = Key::new(HMAC_SHA256, identity.key.secret_der());
+        let reset_key = sign(&source, b"ombrac stateless reset");
+        let cid_key = sign(&source, b"ombrac connection id");
+        let (cid_key, _) = cid_key.as_ref().split_first_chunk().expect("32 bytes");
+
+        let reset_key = Key::new(HMAC_SHA256, reset_key.as_ref());
+        (
+            ombrac_quic::EndpointConfig::new(Arc::new(reset_key)),
+            CidKey::new(cid_key, workers),
+        )
     }
 
-    fn build_server_config(&self) -> Result<ombrac_quic::ServerConfig> {
+    fn build_server_config(&self, identity: Identity) -> Result<ombrac_quic::ServerConfig> {
         use ombrac_quic::crypto::rustls::QuicServerConfig;
 
-        let server_crypto = self.build_tls_config()?;
+        let server_crypto = self.build_tls_config(identity)?;
         let mut server_config = ombrac_quic::ServerConfig::with_crypto(Arc::new(
             QuicServerConfig::try_from(server_crypto)?,
         ));
@@ -57,22 +81,27 @@ impl Config {
         Ok(server_config)
     }
 
-    fn build_tls_config(&self) -> Result<rustls::ServerConfig> {
-        let (certs, key) = if self.enable_self_signed {
+    fn load_identity(&self) -> Result<Identity> {
+        if self.enable_self_signed {
             let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
-            let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into();
-            let certs = vec![CertificateDer::from(cert.cert)];
-            (certs, key)
-        } else {
-            let (cert, key) = self
-                .tls_cert_key_paths
-                .as_ref()
-                .ok_or(Error::ServerMissingCertificate)?;
-            let certs = super::load_certificates(cert)?;
-            let key = super::load_private_key(key)?;
-            (certs, key)
-        };
+            return Ok(Identity {
+                key: PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+                certs: vec![CertificateDer::from(cert.cert)],
+            });
+        }
 
+        let (cert, key) = self
+            .tls_cert_key_paths
+            .as_ref()
+            .ok_or(Error::ServerMissingCertificate)?;
+        Ok(Identity {
+            certs: super::load_certificates(cert)?,
+            key: super::load_private_key(key)?,
+        })
+    }
+
+    fn build_tls_config(&self, identity: Identity) -> Result<rustls::ServerConfig> {
+        let Identity { certs, key } = identity;
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config_builder = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])?;
@@ -116,6 +145,12 @@ impl Default for Config {
     }
 }
 
+/// What the server proves to its clients that it is.
+struct Identity {
+    certs: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+}
+
 /// A socket with everything that is needed to accept connections on it.
 ///
 /// Not bound to a runtime yet, so that it can be handed to a [`Worker`].
@@ -134,37 +169,45 @@ impl Listener {
     /// The kernel spreads clients over them. Only Linux and Android do that, so
     /// there is a single listener on other systems, whatever `workers` says.
     pub fn bind(addr: SocketAddr, config: &Config, workers: usize) -> Result<Vec<Self>> {
-        let sockets = bind_sockets(addr, workers.clamp(1, MAX_WORKERS.into()))?;
+        Self::on_sockets(
+            bind_sockets(addr, workers.clamp(1, MAX_WORKERS.into()))?,
+            config,
+        )
+    }
+
+    /// One listener for each of these sockets, which share an address.
+    fn on_sockets(sockets: Vec<UdpSocket>, config: &Config) -> Result<Vec<Self>> {
+        let identity = config.load_identity()?;
+        let (endpoint_config, cid_key) =
+            Config::build_endpoint_config(&identity, sockets.len() as u8);
         // Sessions and tokens issued by one worker are valid for all.
-        let server_config = config.build_server_config()?;
-        let endpoint_config = config.build_endpoint_config()?;
+        let server_config = config.build_server_config(identity)?;
+
+        let listener = |socket, route, generator: CidGenerator| {
+            let mut endpoint_config = endpoint_config.clone();
+            endpoint_config.cid_generator(move || Box::new(generator.clone()));
+            Self {
+                socket,
+                route,
+                server_config: server_config.clone(),
+                endpoint_config,
+            }
+        };
 
         if sockets.len() == 1 {
+            let generator = CidGenerator::new(cid_key, 0);
             return Ok(sockets
                 .into_iter()
-                .map(|socket| Self {
-                    socket,
-                    route: None,
-                    server_config: server_config.clone(),
-                    endpoint_config: endpoint_config.clone(),
-                })
+                .map(|socket| listener(socket, None, generator.clone()))
                 .collect());
         }
 
-        let routes = Route::between(sockets.len() as u8);
         Ok(sockets
             .into_iter()
-            .zip(routes)
+            .zip(Route::between(&cid_key))
             .map(|(socket, route)| {
-                let mut endpoint_config = endpoint_config.clone();
                 let generator = route.cid_generator();
-                endpoint_config.cid_generator(move || Box::new(generator.clone()));
-                Self {
-                    socket,
-                    route: Some(route),
-                    server_config: server_config.clone(),
-                    endpoint_config,
-                }
+                listener(socket, Some(route), generator)
             })
             .collect())
     }
@@ -238,13 +281,8 @@ pub struct Server {
 
 impl Server {
     pub async fn new(socket: UdpSocket, config: Config) -> Result<Self> {
-        Listener {
-            socket,
-            route: None,
-            server_config: config.build_server_config()?,
-            endpoint_config: config.build_endpoint_config()?,
-        }
-        .start()
+        let mut listeners = Listener::on_sockets(vec![socket], &config)?;
+        listeners.remove(0).start()
     }
 
     /// Closes all connections and waits until the clients have been told, or
