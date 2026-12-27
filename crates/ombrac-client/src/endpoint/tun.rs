@@ -809,11 +809,11 @@ impl Tun {
 mod tests {
     use super::*;
 
-    use hickory_proto::op::{Message, Query, ResponseCode};
+    use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
     use hickory_proto::rr::{Name, RData, RecordType};
 
     async fn ask(dns: &FakeDns, name: &str, record: RecordType) -> Message {
-        let mut query = Message::query();
+        let mut query = Message::new(1, MessageType::Query, OpCode::Query);
         query.add_query(Query::query(Name::from_ascii(name).unwrap(), record));
         let answer = dns.handle_dns_query(&query.to_vec().unwrap()).await;
         answer.unwrap_or_else(|| panic!("no answer for {name}"))
