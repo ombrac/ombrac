@@ -1,0 +1,30 @@
+# Upgrading
+
+Replace both programs and restart them. Configuration files of older versions keep working.
+
+If you installed the archive, repeat the [installation](./getting-started.md#1-install), and run `sudo systemctl restart ombrac-server` or `ombrac-client`. `--version` shows what is installed.
+
+While Ombrac is below 1.0, a new minor version can change the behaviour. The changes that you may notice are listed here.
+
+## After v0.8.0
+
+These changes are on the main branch and not released yet.
+
+**Client and server.** The protocol has not changed. Clients and servers of v0.7.13, v0.8.0 and this version work with each other.
+
+**Things that can stop a program from starting**
+
+- `bind` of the client had no effect before. Now it has, and an address that the computer does not have is an error.
+- `max_connections`, `max_concurrent_streams` and `max_concurrent_datagrams` of the server must not be `0`.
+- Unknown fields in the configuration cause a warning. They are ignored as before, so look for spelling mistakes that you have not noticed yet.
+
+**Things that behave differently**
+
+- [Fast open](./configuration.md#fast-open) is on. If a domain can't be reached, applications behind the SOCKS5 and HTTP proxies see a connection that is reset instead of an error. Set `endpoint.fast_open` to `false` for the old behaviour.
+- The server uses one thread per CPU. Set `transport.workers` to change it.
+- The flow-control windows are upper limits now, and grow when a link needs it. On long and fast links this takes more memory than before, see [Flow-control windows](./configuration.md#flow-control-windows).
+- `max_concurrent_streams` and `max_concurrent_datagrams` had no effect before. Check them if you have set them.
+- The UDP port of the SOCKS5 proxy is only open on the address of the proxy. Before, it was open to the network.
+- Two servers with the same `tls_key` must not be reachable at the same address, because each would end the connections of the other.
+
+**For developers.** The Rust API has changed: `ombrac-transport` has a `Stream` trait and `relay()`, `ombrac-client` has `open_early()`, and `copy_bidirectional` and `BufferedStream` are gone.
