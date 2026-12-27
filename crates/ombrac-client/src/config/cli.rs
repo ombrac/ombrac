@@ -70,6 +70,13 @@ pub struct CliEndpointConfig {
     #[clap(long, value_name = "ADDR", help_heading = "Endpoint")]
     pub socks: Option<SocketAddr>,
 
+    /// Report success to HTTP and SOCKS clients before the server has reached
+    /// the destination, if that is a domain. Saves a round trip, but a failure
+    /// shows as a connection that is reset [default: true]
+    #[cfg(any(feature = "endpoint-http", feature = "endpoint-socks"))]
+    #[clap(long, value_name = "BOOL", help_heading = "Endpoint")]
+    pub fast_open: Option<bool>,
+
     #[cfg(feature = "endpoint-tun")]
     #[clap(flatten)]
     pub tun: Option<CliTunConfig>,
@@ -83,6 +90,8 @@ impl CliEndpointConfig {
             http: self.http,
             #[cfg(feature = "endpoint-socks")]
             socks: self.socks,
+            #[cfg(any(feature = "endpoint-http", feature = "endpoint-socks"))]
+            fast_open: self.fast_open,
             #[cfg(feature = "endpoint-tun")]
             tun: self.tun.map(|t| t.into_tun_config()),
         }
@@ -196,7 +205,8 @@ pub struct CliTransportConfig {
     pub max_streams: Option<u64>,
 
     /// Maximum bytes (per stream) the peer may send before the application reads them.
-    /// Caps single-stream throughput at roughly `window / RTT` [default: 8388608]
+    /// Streams only get as much as they need. Caps single-stream throughput at
+    /// roughly `window / RTT` [default: 67108864]
     #[clap(long, help_heading = "Transport", value_name = "BYTES")]
     pub stream_receive_window: Option<u64>,
 
@@ -204,7 +214,7 @@ pub struct CliTransportConfig {
     #[clap(long, help_heading = "Transport", value_name = "BYTES")]
     pub receive_window: Option<u64>,
 
-    /// Maximum unacknowledged bytes (whole connection) to buffer for sending [default: 20971520]
+    /// Maximum unacknowledged bytes (whole connection) to buffer for sending [default: 67108864]
     #[clap(long, help_heading = "Transport", value_name = "BYTES")]
     pub send_window: Option<u64>,
 }

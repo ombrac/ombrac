@@ -40,7 +40,6 @@ TUN_CIDR = "10.98.0.1/24"
 # A plain TCP download between these two competes with the tunnel in the share
 # cases. Its own addresses give it its own route, and so its own congestion control.
 RIVAL_CLIENT_IP, RIVAL_SERVER_IP = "10.99.1.1", "10.99.1.2"
-MIB = 1 << 20
 
 # rtt, jitter and queue in ms, rate in Mbit/s, loss in percent per direction.
 # Without a rate the link is a plain veth pair, as fast as the machine allows.
@@ -85,10 +84,8 @@ def direct():
     return None, None, []
 
 
-def bare_quic(window, send_window):
-    args = ["--stream-receive-window", window, "--send-window", send_window]
-    route = ["--quic", f"{SERVER_IP}:9443", "--ca", WORK / "ca.pem", *args]
-    return None, None, route
+def bare_quic():
+    return None, None, ["--quic", f"{SERVER_IP}:9443", "--ca", WORK / "ca.pem"]
 
 
 def ombrac_tun(binaries=BIN):
@@ -186,7 +183,7 @@ def shadowsocks():
 
 SUBJECTS = {
     "direct": direct,
-    "quinn": lambda: bare_quic(8 * MIB, 20 * MIB),
+    "quinn": bare_quic,
     "ombrac": ombrac,
     "ombrac-base": lambda: ombrac(BASE),
     "ombrac-tun": ombrac_tun,
@@ -209,6 +206,10 @@ def throughput(direction, streams):
 
 
 CASES = {
+    # What one download gets done in its first two seconds, such as a web page.
+    "start-1": lambda opts: [
+        "throughput", "--direction", "download", "--streams", 1, "--secs", 2, "--warmup", 0,
+    ],
     "down-1": throughput("download", 1),
     "down-16": throughput("download", 16),
     "down-100": throughput("download", 100),
@@ -577,7 +578,7 @@ def command_report(opts):
     ):
         print(f"\n### {scenario}, {case}\n")
         rows = groups[scenario, case]
-        if case.startswith(("down", "up")):
+        if case.startswith(("start", "down", "up")):
             print("| Subject | Mbps | Client CPU s/GB | Server CPU s/GB "
                   "| Client peak MiB | Server peak MiB | Runs |")
             columns = [

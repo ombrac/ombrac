@@ -56,8 +56,7 @@ pub enum Address {
 impl Address {
     /// Unspecified IPv4 address (`0.0.0.0:0`), used for replies whose bound
     /// address is irrelevant.
-    pub const UNSPECIFIED: Address =
-        Address::IPv4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+    pub const UNSPECIFIED: Address = Address::IPv4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
 
     /// Reads an address from an async stream.
     pub async fn read<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Self> {

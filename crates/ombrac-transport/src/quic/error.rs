@@ -15,20 +15,20 @@ pub enum Error {
     Rcgen(#[from] rcgen::Error),
 
     #[error(transparent)]
-    QuinnRustls(#[from] quinn::crypto::rustls::NoInitialCipherSuite),
+    QuinnRustls(#[from] ombrac_quic::crypto::rustls::NoInitialCipherSuite),
 
     #[error(transparent)]
-    QuinnConnect(#[from] quinn::ConnectError),
+    QuinnConnect(#[from] ombrac_quic::ConnectError),
 
     #[error(transparent)]
-    QuinnConnection(#[from] quinn::ConnectionError),
+    QuinnConnection(#[from] ombrac_quic::ConnectionError),
 
     #[cfg(feature = "datagram")]
     #[error(transparent)]
-    QuinnSendDatagram(#[from] quinn::SendDatagramError),
+    QuinnSendDatagram(#[from] ombrac_quic::SendDatagramError),
 
     #[error(transparent)]
-    QuinnVarInt(#[from] quinn::VarIntBoundsExceeded),
+    QuinnVarInt(#[from] ombrac_quic::VarIntBoundsExceeded),
 
     #[error("Certificate or Key must be provided when TLS is enabled")]
     ServerMissingCertificate,

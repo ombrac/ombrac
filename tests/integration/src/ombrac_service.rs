@@ -70,6 +70,8 @@ mod tests {
             listen: server_addr,
             transport: ServerTransportConfig {
                 tls_mode: Some(ServerTlsMode::Insecure),
+                // More than one, so that packets of a client can reach the wrong one.
+                workers: Some(4),
                 ..Default::default()
             },
             connection: Default::default(),
@@ -227,6 +229,39 @@ mod tests {
         assert_eq!(&buf[..len], message);
 
         ombrac_client.shutdown().await;
+        server.shutdown().await;
+        Ok(())
+    }
+
+    /// The kernel picks the worker by the address of the client. A stream has to
+    /// go on when that changes, for example from Wi-Fi to mobile data.
+    #[tokio::test]
+    #[ntest::timeout(30000)]
+    async fn test_stream_survives_a_changing_client_address() -> io::Result<()> {
+        let (client, server, _, _) = setup_test_env().await;
+
+        let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let target: Address = echo.local_addr()?.to_string().as_str().try_into().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = echo.accept().await.unwrap();
+            let (mut read, mut write) = stream.split();
+            tokio::io::copy(&mut read, &mut write).await
+        });
+
+        let mut stream = client.client().open_bidirectional(target).await?;
+        // With 4 workers, ten addresses all on the first one are next to impossible.
+        for i in 0..10u8 {
+            let message = [i; 5000];
+            stream.write_all(&message).await?;
+            let mut reply = [0; 5000];
+            tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut reply)).await??;
+            assert_eq!(reply, message);
+            client.rebind().await?;
+        }
+        assert_eq!(server.metrics().snapshot().connections_accepted, 1);
+
+        drop(stream);
+        client.shutdown().await;
         server.shutdown().await;
         Ok(())
     }

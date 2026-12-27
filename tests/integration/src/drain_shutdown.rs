@@ -13,12 +13,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use ombrac_client::{
-    OmbracClient, ServiceConfig as ClientServiceConfig,
-    TransportConfig as ClientTransportConfig,
+    OmbracClient, ServiceConfig as ClientServiceConfig, TransportConfig as ClientTransportConfig,
 };
 use ombrac_server::{
-    OmbracServer, ServiceConfig as ServerServiceConfig,
-    TransportConfig as ServerTransportConfig, config::TlsMode as ServerTlsMode,
+    OmbracServer, ServiceConfig as ServerServiceConfig, TransportConfig as ServerTransportConfig,
+    config::TlsMode as ServerTlsMode,
 };
 
 fn random_secret() -> String {

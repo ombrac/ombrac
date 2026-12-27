@@ -1,9 +1,8 @@
 use std::io;
-use std::net::UdpSocket;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::broadcast;
+use tokio::sync::{Semaphore, broadcast};
 use tokio::task::JoinHandle;
 
 use ombrac::metrics::Metrics;
@@ -12,12 +11,16 @@ use ombrac_macros::{error, info, warn};
 use ombrac_transport::quic::TransportConfig as QuicTransportConfig;
 use ombrac_transport::quic::error::Error as QuicError;
 use ombrac_transport::quic::server::Config as QuicConfig;
-use ombrac_transport::quic::server::Server as QuicServer;
+use ombrac_transport::quic::server::{Listener as QuicListener, Server as QuicServer};
+use ombrac_transport::worker::Worker;
 
 use crate::config::{ServiceConfig, TlsMode};
 use crate::connection::ConnectionAcceptor;
 
-type BuiltAcceptor = ConnectionAcceptor<QuicServer, Secret>;
+type Acceptor = ConnectionAcceptor<QuicServer, Secret>;
+
+/// How long to wait for clients to learn that the server goes away.
+const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
@@ -71,23 +74,29 @@ macro_rules! require_config {
 /// # Ok(())
 /// # }
 /// ```
+///
+/// The server runs on threads of its own, one for each CPU unless configured
+/// otherwise. A client stays on one of them.
 pub struct OmbracServer {
-    handle: JoinHandle<Result<()>>,
+    workers: Vec<ServerWorker>,
     shutdown_tx: broadcast::Sender<()>,
     metrics: Metrics,
-    // Held to keep the QUIC endpoint alive after the accept loop exits, so
-    // `shutdown_with_drain` can wait for in-flight streams without the
-    // underlying transport being torn down.
-    _acceptor_keepalive: Arc<BuiltAcceptor>,
+}
+
+/// A thread with its own socket, and the clients that the kernel assigned to it.
+struct ServerWorker {
+    accept_loop: JoinHandle<io::Result<()>>,
+    acceptor: Arc<Acceptor>,
+    worker: Worker,
 }
 
 impl OmbracServer {
     /// Builds a new server instance from the configuration.
     ///
     /// This method:
-    /// 1. Creates a QUIC server from the transport configuration
+    /// 1. Binds the QUIC sockets from the transport configuration
     /// 2. Sets up connection validation using the secret
-    /// 3. Spawns the accept loop in a background task
+    /// 3. Starts the threads that accept and serve clients
     /// 4. Returns an OmbracServer handle for lifecycle management
     ///
     /// # Arguments
@@ -99,41 +108,47 @@ impl OmbracServer {
     /// A configured `OmbracServer` instance ready to accept connections, or an error
     /// if configuration is invalid or server setup fails.
     pub async fn build(config: Arc<ServiceConfig>) -> Result<Self> {
-        // Build QUIC server from config
-        let acceptor = quic_server_from_config(&config).await?;
-
-        // Create secret authenticator from config
+        let quic_config = quic_config(&config)?;
         let secret = *blake3::hash(config.secret.as_bytes()).as_bytes();
-
-        // Create connection acceptor with connection config
         let connection_config = Arc::new(config.connection.clone());
-        let acceptor = Arc::new(ConnectionAcceptor::with_config(
-            acceptor,
-            secret,
-            connection_config,
-        ));
-        let metrics = acceptor.metrics();
 
-        // Set up shutdown channel
-        let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
+        // Shared, so that limits and counters are those of the whole server.
+        let connections = Arc::new(Semaphore::new(connection_config.max_connections()));
+        let metrics = Metrics::new();
+        let (shutdown_tx, _) = broadcast::channel(1);
 
-        // Spawn accept loop. Hold a strong reference to the acceptor (and thus
-        // the underlying QUIC server) outside the task as well, so the
-        // transport stays alive after the accept loop exits — needed for
-        // shutdown_with_drain to let in-flight streams finish naturally.
-        let acceptor_for_task = Arc::clone(&acceptor);
-        let handle = tokio::spawn(async move {
-            acceptor_for_task
-                .accept_loop(shutdown_rx)
-                .await
-                .map_err(Error::Io)
-        });
+        info!("binding udp socket to {}", config.listen);
+        let listeners =
+            QuicListener::bind(config.listen, &quic_config, config.transport.workers())?;
+        info!("serving clients on {} threads", listeners.len());
+
+        let mut workers = Vec::with_capacity(listeners.len());
+        for (index, listener) in listeners.into_iter().enumerate() {
+            let worker = Worker::spawn(&format!("ombrac-{index}"))?;
+            let transport = worker.run(async move { listener.start() }).await??;
+            let acceptor = Arc::new(Acceptor::with_shared(
+                transport,
+                secret,
+                connection_config.clone(),
+                connections.clone(),
+                metrics.clone(),
+            ));
+            let accept_loop = worker.spawn_task({
+                let acceptor = acceptor.clone();
+                let shutdown_rx = shutdown_tx.subscribe();
+                async move { acceptor.accept_loop(shutdown_rx).await }
+            });
+            workers.push(ServerWorker {
+                accept_loop,
+                acceptor,
+                worker,
+            });
+        }
 
         Ok(OmbracServer {
-            handle,
+            workers,
             shutdown_tx,
             metrics,
-            _acceptor_keepalive: acceptor,
         })
     }
 
@@ -172,25 +187,37 @@ impl OmbracServer {
     /// ```
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(());
-        match self.handle.await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                error!("the main server task exited with an error: {e}");
-            }
-            Err(e) => {
-                error!("the main server task failed to shut down cleanly: {e}");
-            }
+        self.stop_workers().await;
+    }
+
+    /// Waits for the accept loops, closes what is still open and ends the threads.
+    async fn stop_workers(self) {
+        let mut closing = Vec::with_capacity(self.workers.len());
+        for ServerWorker {
+            accept_loop,
+            acceptor,
+            worker,
+        } in self.workers
+        {
+            closing.push(async move {
+                match accept_loop.await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => error!("a server task exited with an error: {e}"),
+                    Err(e) => error!("a server task failed to shut down cleanly: {e}"),
+                }
+                acceptor.transport().close(CLOSE_TIMEOUT).await;
+                drop(worker);
+            });
         }
+        futures::future::join_all(closing).await;
     }
 
     /// Stops accepting new connections, then waits up to `drain_timeout` for
     /// in-flight streams to close naturally before returning.
     ///
     /// Returns `true` if all streams drained within the timeout, `false` if
-    /// the timeout elapsed with active streams still in flight. In the latter
-    /// case, those streams' tasks will keep running until their underlying
-    /// QUIC connection closes (typically via idle timeout) — they are not
-    /// hard-cancelled by this call.
+    /// the timeout elapsed with active streams still in flight. Those are
+    /// closed.
     ///
     /// Use this for rolling restarts where you want existing client requests
     /// to complete before the process exits.
@@ -217,18 +244,13 @@ impl OmbracServer {
             }
         };
 
-        // Either way, wait for the accept-loop task to clean up.
-        match self.handle.await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => error!("server task exited with error: {e}"),
-            Err(e) => error!("server task failed to shut down cleanly: {e}"),
-        }
+        self.stop_workers().await;
 
         drained
     }
 }
 
-async fn quic_server_from_config(config: &ServiceConfig) -> Result<QuicServer> {
+fn quic_config(config: &ServiceConfig) -> Result<QuicConfig> {
     let transport_cfg = &config.transport;
     let mut quic_config = QuicConfig::new();
 
@@ -255,24 +277,12 @@ async fn quic_server_from_config(config: &ServiceConfig) -> Result<QuicServer> {
             )?);
         }
         TlsMode::Insecure => {
-            warn!(
-                "================================================================"
-            );
-            warn!(
-                "TLS IS IN INSECURE MODE — self-signed certificates will be used."
-            );
-            warn!(
-                "This bypasses any meaningful authentication of the SERVER and"
-            );
-            warn!(
-                "is intended for local development and CI only. DO NOT use this"
-            );
-            warn!(
-                "mode on a network you don't control."
-            );
-            warn!(
-                "================================================================"
-            );
+            warn!("================================================================");
+            warn!("TLS IS IN INSECURE MODE — self-signed certificates will be used.");
+            warn!("This bypasses any meaningful authentication of the SERVER and");
+            warn!("is intended for local development and CI only. DO NOT use this");
+            warn!("mode on a network you don't control.");
+            warn!("================================================================");
             quic_config.enable_self_signed = true;
         }
     }
@@ -304,10 +314,5 @@ async fn quic_server_from_config(config: &ServiceConfig) -> Result<QuicServer> {
         .map_err(map_transport_err)?;
     quic_config.transport_config(transport_config);
 
-    info!("binding udp socket to {}", config.listen);
-    let socket = UdpSocket::bind(config.listen)?;
-
-    QuicServer::new(socket, quic_config)
-        .await
-        .map_err(Error::Quic)
+    Ok(quic_config)
 }

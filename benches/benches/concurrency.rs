@@ -79,29 +79,25 @@ fn bench_concurrent_encode(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("concurrency/encode");
     for &workers in worker_counts {
-        group.bench_with_input(
-            BenchmarkId::new("workers", workers),
-            &workers,
-            |b, &n| {
-                b.to_async(&runtime).iter(|| {
-                    let msg = msg.clone();
-                    async move {
-                        let mut handles = Vec::with_capacity(n);
-                        for _ in 0..n {
-                            let m = msg.clone();
-                            handles.push(tokio::spawn(async move {
-                                for _ in 0..100 {
-                                    encode(&m).unwrap();
-                                }
-                            }));
-                        }
-                        for h in handles {
-                            h.await.unwrap();
-                        }
+        group.bench_with_input(BenchmarkId::new("workers", workers), &workers, |b, &n| {
+            b.to_async(&runtime).iter(|| {
+                let msg = msg.clone();
+                async move {
+                    let mut handles = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        let m = msg.clone();
+                        handles.push(tokio::spawn(async move {
+                            for _ in 0..100 {
+                                encode(&m).unwrap();
+                            }
+                        }));
                     }
-                });
-            },
-        );
+                    for h in handles {
+                        h.await.unwrap();
+                    }
+                }
+            });
+        });
     }
     group.finish();
 }

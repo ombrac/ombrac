@@ -99,7 +99,8 @@ pub struct CliTransportConfig {
     pub max_streams: Option<u64>,
 
     /// Maximum bytes (per stream) the peer may send before the application reads them.
-    /// Caps single-stream throughput at roughly `window / RTT` [default: 8388608]
+    /// Streams only get as much as they need. Caps single-stream throughput at
+    /// roughly `window / RTT` [default: 67108864]
     #[clap(long, help_heading = "Transport", value_name = "BYTES")]
     pub stream_receive_window: Option<u64>,
 
@@ -107,9 +108,14 @@ pub struct CliTransportConfig {
     #[clap(long, help_heading = "Transport", value_name = "BYTES")]
     pub receive_window: Option<u64>,
 
-    /// Maximum unacknowledged bytes (whole connection) to buffer for sending [default: 20971520]
+    /// Maximum unacknowledged bytes (whole connection) to buffer for sending [default: 67108864]
     #[clap(long, help_heading = "Transport", value_name = "BYTES")]
     pub send_window: Option<u64>,
+
+    /// Threads that serve clients, each with its own socket. A client stays on
+    /// one of them. More than one needs Linux [default: number of CPUs]
+    #[clap(long, help_heading = "Transport", value_name = "NUM")]
+    pub workers: Option<usize>,
 }
 
 /// CLI-specific logging configuration
@@ -139,6 +145,7 @@ impl CliTransportConfig {
             stream_receive_window: self.stream_receive_window,
             receive_window: self.receive_window,
             send_window: self.send_window,
+            workers: self.workers,
         }
     }
 }

@@ -1,0 +1,39 @@
+[package]
+name = "ombrac-quic"
+version.workspace = true
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+authors = ["The quinn Contributors", "Contributors"]
+repository.workspace = true
+description = "QUIC for the ombrac tunnel, derived from quinn and quinn-proto"
+keywords.workspace = true
+
+[dependencies]
+aws-lc-rs = { workspace = true, features = ["aws-lc-sys", "prebuilt-nasm"] }
+bytes = { workspace = true, features = ["std"] }
+fastbloom = { workspace = true }
+lru-slab = { workspace = true }
+pin-project-lite = { workspace = true }
+rand = { workspace = true, features = ["std", "std_rng", "sys_rng", "thread_rng"] }
+rustc-hash = { workspace = true, features = ["std"] }
+rustls = { workspace = true, features = ["std", "aws-lc-rs"] }
+slab = { workspace = true }
+socket2 = { workspace = true }
+thiserror = { workspace = true }
+tinyvec = { workspace = true, features = ["alloc"] }
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+tracing = { workspace = true, features = ["std"] }
+udp = { package = "quinn-udp", version = "0.5", default-features = false, features = ["tracing"] }
+
+[dev-dependencies]
+anyhow = "1"
+assert_matches = "1"
+hex-literal = "1"
+lazy_static = "1"
+rand_pcg = { workspace = true }
+rcgen = { workspace = true, features = ["crypto", "aws_lc_rs"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util"] }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt", "ansi", "time", "local-time"] }
+
+[lints]
+workspace = true

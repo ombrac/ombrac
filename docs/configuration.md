@@ -20,19 +20,37 @@ For self-signed or private CA setups, generate a CA and sign a server certificat
 
 ## Flow-control windows
 
-A single stream cannot go faster than about `stream_receive_window / RTT`. The default of 8 MiB allows about 670 Mbps at 100 ms and 330 Mbps at 200 ms. To go faster, raise it on the **receiving** side: the client for downloads, the server for uploads.
+The windows adapt to the path, and there is usually no need to change them. The settings are upper limits.
 
-`send_window` applies to the **sending** side and limits all streams of a connection together, in the same way. Keep it at least as large as the other side's `stream_receive_window`.
+`stream_receive_window` is the most that one stream may receive before somebody reads it. A stream starts with 1 MiB and gets more when it is read so fast that the path needs it, which only happens on links that are both fast and long. A single stream cannot go faster than about `stream_receive_window / RTT`, so the default of 64 MiB allows about 2.7 Gbps at 200 ms. To go faster, raise it on the **receiving** side: the client for downloads, the server for uploads.
 
-Windows cost memory, because a stream can hold up to `stream_receive_window` bytes that nobody has read yet, and a connection up to `send_window` bytes that are not acknowledged yet. On a server with little memory and many clients, lower both.
+`send_window` applies to the **sending** side and limits all streams of a connection together. The sender keeps data until it is acknowledged, so this also limits the speed to about `send_window / RTT`. Data that has not been sent yet is limited to about 1 MiB in any case.
+
+What the path holds has to fit into memory: 1 Gbps at 150 ms takes about 20 MB on each side. On a server with little memory and many clients that are far away, lower both settings.
 
 `receive_window` limits the unread bytes of all streams of a connection together. It has no limit by default, because a few paused downloads could otherwise use it up and stall every other stream.
 
 On iOS the defaults are 1250000 and 10000000 bytes, to stay within the memory limit for network extensions.
 
+## Fast open
+
+An application that connects through the SOCKS5 or HTTP proxy is told right away that the connection stands, before the server has reached the destination. It can then send its request one round trip earlier, which on a long link is most of the time it takes to open a page.
+
+The price is that a failure arrives late. If the server cannot reach the destination, the application sees a connection that is reset, instead of an error from the proxy. Browsers show both as a page that does not load.
+
+This applies only to destinations given as a domain name. Applications that pass an IP address may be trying several addresses at once, and need to know which one answers, so they always wait for the server. To wait in every case, set `endpoint.fast_open` to `false`.
+
+Two endpoints have no choice, whatever this setting says. A plain HTTP request through the HTTP proxy is sent on at once, and gets a `503` answer if that fails. Applications behind the TUN device are connected to the client itself, so they always see a failure as a reset.
+
+## Workers
+
+The server runs one thread per CPU, and each connection stays on one of them. The threads have a UDP socket each, all on the same port, and the system spreads the clients over them. A single client therefore uses at most one CPU on the server, or a little more with the work of the system. Only Linux and Android can share a port like this. On other systems there is one thread for all clients.
+
+Use `transport.workers` to leave CPUs to other programs.
+
 ## UDP receive buffer
 
-Ombrac asks the system for a 4 MiB receive buffer on its QUIC socket. Linux allows only about 200 KB unless it is told otherwise. Fast downloads then lose packets on the receiving machine, and Ombrac logs `the system limits the udp receive buffer`. To allow the full size:
+Ombrac asks the system for a 4 MiB receive buffer on each QUIC socket. Linux allows only about 200 KB unless it is told otherwise. Fast downloads then lose packets on the receiving machine, and Ombrac logs `the system limits the udp receive buffer`. To allow the full size:
 
 ```bash
 sudo sysctl -w net.core.rmem_max=4194304
@@ -90,9 +108,10 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
 | `idle_timeout` | integer | Idle timeout before closing connection (ms) | `30000` |
 | `keep_alive` | integer | Keep-alive interval (ms) | `8000` |
 | `max_streams` | integer | Max simultaneous bidirectional streams | `1000` |
-| `stream_receive_window` | integer | Per-stream receive window (bytes); see [Flow-control windows](#flow-control-windows) | `8388608` |
+| `stream_receive_window` | integer | Largest per-stream receive window (bytes); see [Flow-control windows](#flow-control-windows) | `67108864` |
 | `receive_window` | integer | Receive window for the whole connection (bytes) | *(unlimited)* |
-| `send_window` | integer | Max unacknowledged bytes buffered for sending, whole connection | `20971520` |
+| `send_window` | integer | Max unacknowledged bytes buffered for sending, whole connection | `67108864` |
+| `workers` | integer | Threads that serve clients; see [Workers](#workers) | *(number of CPUs)* |
 
 **`connection`**
 
@@ -119,6 +138,7 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
   "endpoint": {
     "socks": "127.0.0.1:1080",
     "http": "127.0.0.1:8080",
+    "fast_open": true,
     "tun": {
       "tun_ipv4": "10.0.0.1/8",
       "tun_ipv6": "fd00::1/8",
@@ -156,6 +176,7 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
 |-------|------|-------------|---------|
 | `socks` | string | Bind address for SOCKS5 proxy | |
 | `http` | string | Bind address for HTTP/HTTPS proxy | |
+| `fast_open` | bool | Don't wait for the server when the destination is a domain; see [Fast open](#fast-open) | `true` |
 | `tun.tun_ipv4` | string | IPv4 address/subnet for the TUN device (CIDR) | |
 | `tun.tun_ipv6` | string | IPv6 address/subnet for the TUN device (CIDR) | |
 | `tun.tun_mtu` | integer | MTU for the TUN device | `1500` |
@@ -179,9 +200,9 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
 | `idle_timeout` | integer | Idle timeout before closing connection (ms) | `30000` |
 | `keep_alive` | integer | Keep-alive interval (ms) | `8000` |
 | `max_streams` | integer | Max simultaneous bidirectional streams | `100` |
-| `stream_receive_window` | integer | Per-stream receive window (bytes); see [Flow-control windows](#flow-control-windows) | `8388608` |
+| `stream_receive_window` | integer | Largest per-stream receive window (bytes); see [Flow-control windows](#flow-control-windows) | `67108864` |
 | `receive_window` | integer | Receive window for the whole connection (bytes) | *(unlimited)* |
-| `send_window` | integer | Max unacknowledged bytes buffered for sending, whole connection | `20971520` |
+| `send_window` | integer | Max unacknowledged bytes buffered for sending, whole connection | `67108864` |
 
 **`logging`**
 

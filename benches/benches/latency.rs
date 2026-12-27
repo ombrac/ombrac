@@ -27,7 +27,9 @@ fn bench_encode_latency(c: &mut Criterion) {
     };
 
     group.bench_function("ClientHello", |b| b.iter(|| encode(&hello).unwrap()));
-    group.bench_function("ClientConnect/ipv4", |b| b.iter(|| encode(&connect).unwrap()));
+    group.bench_function("ClientConnect/ipv4", |b| {
+        b.iter(|| encode(&connect).unwrap())
+    });
     group.bench_function("ServerConnectResponse/Ok", |b| {
         b.iter(|| encode(&response_ok).unwrap())
     });

@@ -57,7 +57,7 @@ sudo python3 benches/tunnel/run.py run --scenarios home,home-shallow --cases sha
 | Name | What it is |
 |---|---|
 | `direct` | Plain TCP or UDP without a tunnel |
-| `quinn` | Bare QUIC streams, BBR, the default windows of ombrac. The gap to `ombrac` is the cost of ombrac itself |
+| `quinn` | Bare streams of `ombrac-quic`, the QUIC implementation of ombrac, with its default settings. The gap to `ombrac` is the cost of everything above QUIC. The name is from the time when that was quinn |
 | `ombrac` | Default settings |
 | `ombrac-tun` | ombrac through its TUN device instead of SOCKS5, so the client also runs the userspace TCP/IP stack |
 | `ombrac-base`, `ombrac-tun-base` | Older ombrac binaries that you put in `target/base`, to compare before and after a change. Run only when named in `--subjects` |
@@ -66,6 +66,19 @@ sudo python3 benches/tunnel/run.py run --scenarios home,home-shallow --cases sha
 | `shadowsocks` | shadowsocks-rust, `2022-blake3-aes-128-gcm`, over TCP with the kernel's congestion control |
 
 The other tunnels are downloaded as pinned releases and checked against a SHA-256 hash.
+
+### Cases
+
+| Name | What it measures |
+|---|---|
+| `down-N`, `up-N` | Throughput of N streams at once, after the warm-up |
+| `start-1` | One download from its very beginning: the first two seconds, including the time to connect. `--secs` and `--warmup` do not change it |
+| `latency` | Time to the first byte on new connections, and round trips on an open one |
+| `latency-loaded` | The same while 4 downloads run |
+| `udp` | Loss and round trips of 1,000 packets per second |
+| `share-cubic`, `share-bbr` | See above |
+
+The load generator names its target by domain, as browsers do. ombrac starts sending to domains without waiting for the server ([`fast_open`](../docs/configuration.md#fast-open)), which saves a round trip in `latency` and `start-1`.
 
 ### Reading the results
 

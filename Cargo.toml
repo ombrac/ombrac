@@ -6,6 +6,7 @@ members = [
     "crates/ombrac-server",
     "crates/ombrac-macros",
     "crates/ombrac-netstack",
+    "crates/ombrac-quic",
     "crates/ombrac-transport",
 
     "benches",
@@ -29,6 +30,7 @@ ombrac-client = { version = "0.8.0", path = "crates/ombrac-client", default-feat
 ombrac-server = { version = "0.8.0", path = "crates/ombrac-server", default-features = false }
 ombrac-macros = { version = "0.8.0", path = "crates/ombrac-macros", default-features = false }
 ombrac-transport = { version = "0.8.0", path = "crates/ombrac-transport", default-features = false }
+ombrac-quic = { version = "0.8.0", path = "crates/ombrac-quic", default-features = false }
 ombrac-netstack = { version = "0.8.0", path = "crates/ombrac-netstack", default-features = false }
 
 bytes = { version = "1", default-features = false }
@@ -68,8 +70,13 @@ serde = { version = "1", default-features = false }
 serde_json = { version = "1" }
 
 # quic
-quinn = { version = "0.11", default-features = false }
-quinn-proto = { version = "0.11", default-features = false }
+fastbloom = { version = "0.17", default-features = false }
+lru-slab = { version = "0.1.2", default-features = false }
+pin-project-lite = { version = "0.2", default-features = false }
+rand_pcg = { version = "0.10", default-features = false }
+rustc-hash = { version = "2", default-features = false }
+slab = { version = "0.4.6", default-features = false }
+tinyvec = { version = "1.1", default-features = false }
 rustls = { version = "0.23", default-features = false }
 aws-lc-rs = { version = "1", default-features = false }
 webpki-roots = { version = "1.0", default-features = false }

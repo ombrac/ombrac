@@ -4,9 +4,7 @@ use std::path::PathBuf;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
-use ombrac_transport::quic::{
-    Congestion, DEFAULT_SEND_WINDOW, DEFAULT_STREAM_RECEIVE_WINDOW,
-};
+use ombrac_transport::quic::{Congestion, DEFAULT_SEND_WINDOW, DEFAULT_STREAM_RECEIVE_WINDOW};
 
 pub mod cli;
 pub mod json;
@@ -22,6 +20,13 @@ pub struct EndpointConfig {
     #[cfg(feature = "endpoint-socks")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub socks: Option<SocketAddr>,
+
+    /// Report success to HTTP and SOCKS clients before the server has reached
+    /// the destination, if that is a domain. Saves a round trip, but a failure
+    /// shows as a connection that is reset [default: true]
+    #[cfg(any(feature = "endpoint-http", feature = "endpoint-socks"))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fast_open: Option<bool>,
 
     #[cfg(feature = "endpoint-tun")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -84,7 +89,8 @@ pub struct TransportConfig {
     pub max_streams: Option<u64>,
 
     /// Maximum bytes (per stream) the peer may send before the application reads them.
-    /// Caps single-stream throughput at roughly `window / RTT` [default: 8388608]
+    /// Streams only get as much as they need. Caps single-stream throughput at
+    /// roughly `window / RTT` [default: 67108864]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_receive_window: Option<u64>,
 
@@ -92,7 +98,7 @@ pub struct TransportConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receive_window: Option<u64>,
 
-    /// Maximum unacknowledged bytes (whole connection) to buffer for sending [default: 20971520]
+    /// Maximum unacknowledged bytes (whole connection) to buffer for sending [default: 67108864]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub send_window: Option<u64>,
 }
@@ -300,6 +306,8 @@ impl ConfigBuilder {
             http: _override_config.http.or(_base.http),
             #[cfg(feature = "endpoint-socks")]
             socks: _override_config.socks.or(_base.socks),
+            #[cfg(any(feature = "endpoint-http", feature = "endpoint-socks"))]
+            fast_open: _override_config.fast_open.or(_base.fast_open),
             #[cfg(feature = "endpoint-tun")]
             tun: Self::merge_tun(_base.tun, _override_config.tun),
         }
@@ -460,9 +468,9 @@ mod tests {
         assert_eq!(cfg.transport.keep_alive, Some(8000));
         assert_eq!(cfg.transport.max_streams, Some(100));
         assert_eq!(cfg.transport.zero_rtt, Some(false));
-        assert_eq!(cfg.transport.stream_receive_window, Some(8 * 1024 * 1024));
+        assert_eq!(cfg.transport.stream_receive_window, Some(64 * 1024 * 1024));
         assert_eq!(cfg.transport.receive_window, None);
-        assert_eq!(cfg.transport.send_window, Some(20 * 1024 * 1024));
+        assert_eq!(cfg.transport.send_window, Some(64 * 1024 * 1024));
     }
 
     #[test]
@@ -602,11 +610,7 @@ mod tests {
     fn load_from_file_reads_real_file() {
         let dir = std::env::temp_dir();
         let path = dir.join(format!("ombrac-client-cfg-{}.json", std::process::id()));
-        std::fs::write(
-            &path,
-            r#"{"secret":"k","server":"1.1.1.1:443"}"#,
-        )
-        .unwrap();
+        std::fs::write(&path, r#"{"secret":"k","server":"1.1.1.1:443"}"#).unwrap();
 
         let cfg = load_from_file(&path).unwrap();
         assert_eq!(cfg.secret, "k");
@@ -630,10 +634,7 @@ mod tests {
             "endpoint": { "socks": "127.0.0.1:1080" }
         }"#;
         let cfg = load_from_json(json).unwrap();
-        assert_eq!(
-            cfg.endpoint.socks.unwrap().to_string(),
-            "127.0.0.1:1080"
-        );
+        assert_eq!(cfg.endpoint.socks.unwrap().to_string(), "127.0.0.1:1080");
     }
 
     #[test]

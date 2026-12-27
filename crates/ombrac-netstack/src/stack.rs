@@ -166,11 +166,7 @@ impl NetStack {
                 tcp_inbound: tcp_inbound_app,
                 packet_outbound: packet_receiver,
             },
-            TcpConnection::new(
-                config.clone(),
-                tcp_outbound_stack,
-                packet_sender.clone(),
-            ),
+            TcpConnection::new(config.clone(), tcp_outbound_stack, packet_sender.clone()),
             UdpTunnel::new(
                 config.into(),
                 udp_outbound_stack,
@@ -317,7 +313,13 @@ mod tests {
     use etherparse::PacketBuilder;
     use futures::SinkExt;
 
-    fn build_ipv4_udp(src: [u8; 4], dst: [u8; 4], src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
+    fn build_ipv4_udp(
+        src: [u8; 4],
+        dst: [u8; 4],
+        src_port: u16,
+        dst_port: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
         let builder = PacketBuilder::ipv4(src, dst, 64).udp(src_port, dst_port);
         let mut buf = Vec::with_capacity(builder.size(payload.len()));
         builder.write(&mut buf, payload).unwrap();
@@ -325,13 +327,21 @@ mod tests {
     }
 
     fn build_ipv4_tcp(src: [u8; 4], dst: [u8; 4], src_port: u16, dst_port: u16) -> Vec<u8> {
-        let builder = PacketBuilder::ipv4(src, dst, 64).tcp(src_port, dst_port, 0, 1024).syn();
+        let builder = PacketBuilder::ipv4(src, dst, 64)
+            .tcp(src_port, dst_port, 0, 1024)
+            .syn();
         let mut buf = Vec::with_capacity(builder.size(0));
         builder.write(&mut buf, &[]).unwrap();
         buf
     }
 
-    fn build_ipv6_udp(src: [u8; 16], dst: [u8; 16], src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
+    fn build_ipv6_udp(
+        src: [u8; 16],
+        dst: [u8; 16],
+        src_port: u16,
+        dst_port: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
         let builder = PacketBuilder::ipv6(src, dst, 64).udp(src_port, dst_port);
         let mut buf = Vec::with_capacity(builder.size(payload.len()));
         builder.write(&mut buf, payload).unwrap();
@@ -425,8 +435,15 @@ mod tests {
         let (udp_tx, mut udp_rx) = mpsc::channel::<Packet>(1);
         let (tcp_tx, _tcp_rx) = mpsc::channel::<Packet>(1);
         let mut sink = StackSplitSink::new(udp_tx, tcp_tx);
-        let packet =
-            || Packet::new(build_ipv4_udp([10, 0, 0, 1], [10, 0, 0, 2], 1000, 53, b"dns"));
+        let packet = || {
+            Packet::new(build_ipv4_udp(
+                [10, 0, 0, 1],
+                [10, 0, 0, 2],
+                1000,
+                53,
+                b"dns",
+            ))
+        };
 
         sink.send(packet()).await.unwrap();
         let blocked = tokio::spawn(async move { sink.send(packet()).await });

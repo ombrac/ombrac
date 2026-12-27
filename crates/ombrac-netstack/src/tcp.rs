@@ -618,9 +618,17 @@ mod stream {
 
     impl AsyncWrite for TcpStream {
         fn poll_write(
-            mut self: std::pin::Pin<&mut Self>,
+            self: std::pin::Pin<&mut Self>,
             cx: &mut Context<'_>,
             buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.poll_write_vectored(cx, &[std::io::IoSlice::new(buf)])
+        }
+
+        fn poll_write_vectored(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bufs: &[std::io::IoSlice<'_>],
         ) -> Poll<std::io::Result<usize>> {
             if self.shared_state.socket_dropped.load(Ordering::Acquire)
                 || self.shared_state.write_closed.load(Ordering::Acquire)
@@ -638,12 +646,23 @@ mod stream {
                 }
             }
 
-            let n = self.send_buffer_prod.push_slice(buf);
+            let mut n = 0;
+            for buf in bufs {
+                let pushed = self.send_buffer_prod.push_slice(buf);
+                n += pushed;
+                if pushed < buf.len() {
+                    break;
+                }
+            }
             if n > 0 {
                 self.worker_notifier.notify_one();
             }
 
             Poll::Ready(Ok(n))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
         }
 
         fn poll_flush(

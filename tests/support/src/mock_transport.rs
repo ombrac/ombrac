@@ -14,6 +14,8 @@ use ombrac_transport::{Acceptor, Connection, Initiator};
 #[derive(Debug)]
 pub struct MockStream(DuplexStream);
 
+impl ombrac_transport::Stream for MockStream {}
+
 impl AsyncRead for MockStream {
     fn poll_read(
         mut self: Pin<&mut Self>,

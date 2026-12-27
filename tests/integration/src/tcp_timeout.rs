@@ -126,9 +126,7 @@ mod tests {
         assert!(
             matches!(
                 err.kind(),
-                io::ErrorKind::ConnectionRefused
-                    | io::ErrorKind::Other
-                    | io::ErrorKind::BrokenPipe
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::Other | io::ErrorKind::BrokenPipe
             ),
             "unexpected error kind: {:?}",
             err.kind()

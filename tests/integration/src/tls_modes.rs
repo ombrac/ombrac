@@ -64,11 +64,8 @@ fn generate_pki() -> PkiPaths {
     use std::str::FromStr;
 
     let unique = PKI_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "ombrac-tls-test-{}-{}",
-        std::process::id(),
-        unique
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("ombrac-tls-test-{}-{}", std::process::id(), unique));
     std::fs::create_dir_all(&dir).expect("create test pki dir");
 
     // 1. Build a root CA and turn it into an Issuer for signing children.

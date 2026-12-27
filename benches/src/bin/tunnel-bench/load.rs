@@ -55,7 +55,9 @@ impl Route {
                 stream.set_nodelay(true)?;
                 Box::new(stream)
             }
-            Self::Socks { proxy, target } => Box::new(socks5(*proxy, 1, *target).await?.0),
+            Self::Socks { proxy, target } => {
+                Box::new(socks5(*proxy, 1, socks_domain(*target)).await?.0)
+            }
             Self::Quic(connection, _) => Box::new(connection.open_bidirectional().await?),
         };
         stream.write_u8(mode).await?;
@@ -80,12 +82,19 @@ fn socks_addr(addr: SocketAddr) -> Vec<u8> {
     out
 }
 
+/// The IP address in the form of a domain. Browsers leave the lookup to the
+/// proxy and send the domain, which tunnels may handle in a different way. This
+/// does the same without measuring a DNS server.
+fn socks_domain(addr: SocketAddr) -> Vec<u8> {
+    let name = addr.ip().to_string();
+    let mut out = vec![3, name.len() as u8];
+    out.extend(name.as_bytes());
+    out.extend(addr.port().to_be_bytes());
+    out
+}
+
 /// Sends a SOCKS5 request and returns the stream with the address in the reply.
-async fn socks5(
-    proxy: SocketAddr,
-    command: u8,
-    addr: SocketAddr,
-) -> Result<(TcpStream, SocketAddr)> {
+async fn socks5(proxy: SocketAddr, command: u8, addr: Vec<u8>) -> Result<(TcpStream, SocketAddr)> {
     let mut stream = TcpStream::connect(proxy).await?;
     stream.set_nodelay(true)?;
     stream.write_all(&[5, 1, 0]).await?;
@@ -96,7 +105,7 @@ async fn socks5(
     }
 
     let mut request = vec![5, command, 0];
-    request.extend(socks_addr(addr));
+    request.extend(addr);
     stream.write_all(&request).await?;
 
     let mut head = [0u8; 4];
@@ -308,7 +317,7 @@ pub async fn udp(args: RouteArgs, pps: f64, size: usize, secs: u64) -> Result<Va
     // The association ends when its TCP connection does, so hold on to it.
     let (header, _control) = match args.socks {
         Some(proxy) => {
-            let (control, mut relay) = socks5(proxy, 3, any).await?;
+            let (control, mut relay) = socks5(proxy, 3, socks_addr(any)).await?;
             if relay.ip().is_unspecified() {
                 relay.set_ip(proxy.ip());
             }

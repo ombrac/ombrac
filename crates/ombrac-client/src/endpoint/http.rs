@@ -7,27 +7,44 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, combinators::BoxBody};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use tokio::net::TcpListener;
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
 
 use ombrac::protocol::Address;
 use ombrac_macros::{error, info};
+use ombrac_transport::io::{RelayStats, relay};
 use ombrac_transport::quic::Connection as QuicConnection;
 use ombrac_transport::quic::client::Client as QuicClient;
 
 use crate::client::Client;
-use crate::connection::BufferedStream;
+use crate::connection::TunnelStream;
 
+type QuicStream = <QuicConnection as ombrac_transport::Connection>::Stream;
 type HttpResult = Result<Response<BoxBody<Bytes, hyper::Error>>, hyper::Error>;
 type HyperClientBuilder = hyper::client::conn::http1::Builder;
 type HyperServerBuilder = hyper::server::conn::http1::Builder;
 
 pub struct Server {
     client: Arc<Client<QuicClient, QuicConnection>>,
+    fast_open: bool,
 }
 
 impl Server {
     pub fn new(client: Arc<Client<QuicClient, QuicConnection>>) -> Self {
-        Self { client }
+        Self {
+            client,
+            fast_open: false,
+        }
+    }
+
+    /// Whether to report success for a domain before the server has reached it.
+    ///
+    /// Saves a round trip. If the server fails, the connection is reset. This
+    /// does not apply to IP addresses, because an application that resolves
+    /// names itself tries the next address when the first one fails.
+    pub fn fast_open(mut self, enabled: bool) -> Self {
+        self.fast_open = enabled;
+        self
     }
 
     pub async fn accept_loop(
@@ -54,10 +71,11 @@ impl Server {
 
                     let _ = stream.set_nodelay(true);
                     let client = self.client.clone();
+                    let fast_open = self.fast_open;
                     tokio::spawn(async move {
                         let io = TokioIo::new(stream);
                         let service = hyper::service::service_fn(move |req| {
-                            Self::proxy_handler(req, client.clone(), remote_addr)
+                            Self::proxy_handler(req, client.clone(), remote_addr, fast_open)
                         });
 
                         if let Err(e) = HyperServerBuilder::new()
@@ -83,13 +101,23 @@ impl Server {
         req: Request<hyper::body::Incoming>,
         client: Arc<Client<QuicClient, QuicConnection>>,
         remote_addr: SocketAddr,
+        fast_open: bool,
     ) -> HttpResult {
         let target_addr = match Self::extract_target_address(&req) {
             Ok(addr) => addr,
             Err(response) => return Ok(*response),
         };
 
-        let outbound_conn = match client.open_bidirectional(target_addr.clone()).await {
+        // The answer to a plain request comes from the destination, so there we
+        // learn about a failure in time without waiting for the connection.
+        let early = req.method() != Method::CONNECT
+            || (fast_open && matches!(target_addr, Address::Domain(..)));
+        let result = if early {
+            client.open_early(target_addr.clone()).await
+        } else {
+            client.open_bidirectional(target_addr.clone()).await
+        };
+        let outbound_conn = match result {
             Ok(conn) => conn,
             Err(e) => {
                 error!(
@@ -110,35 +138,30 @@ impl Server {
 
     async fn handle_connect(
         req: Request<hyper::body::Incoming>,
-        mut dest_stream: BufferedStream<<QuicConnection as ombrac_transport::Connection>::Stream>,
+        mut dest_stream: TunnelStream<QuicStream>,
         remote_addr: SocketAddr,
         target_addr: Address,
     ) -> HttpResult {
         tokio::spawn(async move {
             match hyper::upgrade::on(req).await {
                 Ok(upgraded) => {
-                    let mut upgraded_io = TokioIo::new(upgraded);
-                    match ombrac_transport::io::copy_bidirectional(
-                        &mut upgraded_io,
-                        &mut dest_stream,
-                    )
-                    .await
-                    {
-                        Ok(stats) => {
+                    let (stats, result) = Self::tunnel(upgraded, &mut dest_stream).await;
+                    match result {
+                        Ok(()) => {
                             info!(
                                 src_addr = %remote_addr,
                                 dst_addr = %target_addr,
-                                send = stats.a_to_b_bytes,
-                                recv = stats.b_to_a_bytes,
+                                send = stats.to_tunnel,
+                                recv = stats.from_tunnel,
                                 "tcp connect"
                             );
                         }
-                        Err((err, stats)) => {
+                        Err(err) => {
                             error!(
                                 src_addr = %remote_addr,
                                 dst_addr = %target_addr,
-                                send = stats.a_to_b_bytes,
-                                recv = stats.b_to_a_bytes,
+                                send = stats.to_tunnel,
+                                recv = stats.from_tunnel,
                                 error = %err,
                                 "tcp connect"
                             );
@@ -158,9 +181,41 @@ impl Server {
         Ok(Response::new(empty_body()))
     }
 
+    /// Relays the connection of the application once it is no longer HTTP.
+    async fn tunnel(
+        upgraded: hyper::upgrade::Upgraded,
+        dest_stream: &mut TunnelStream<QuicStream>,
+    ) -> (RelayStats, io::Result<()>) {
+        let parts = match upgraded.downcast::<TokioIo<TcpStream>>() {
+            Ok(parts) => parts,
+            Err(_) => {
+                let error = io::Error::other("not a TCP connection");
+                return (RelayStats::default(), Err(error));
+            }
+        };
+        let mut stream = parts.io.into_inner();
+
+        // What the application has sent together with its request
+        let early_data = parts.read_buf;
+        let (stats, result) = match dest_stream.write_all(&early_data).await {
+            Ok(()) => {
+                let (mut stats, result) = relay(&mut stream, dest_stream).await;
+                stats.to_tunnel += early_data.len() as u64;
+                (stats, result)
+            }
+            Err(e) => (RelayStats::default(), Err(e)),
+        };
+        if result.is_err() {
+            // Reset the connection, or the application would take what it
+            // received for everything.
+            let _ = stream.set_zero_linger();
+        }
+        (stats, result)
+    }
+
     async fn handle_http(
         req: Request<hyper::body::Incoming>,
-        outbound_conn: BufferedStream<<QuicConnection as ombrac_transport::Connection>::Stream>,
+        outbound_conn: TunnelStream<QuicStream>,
         remote_addr: SocketAddr,
         target_addr: Address,
     ) -> HttpResult {
@@ -183,8 +238,12 @@ impl Server {
             }
         });
 
-        let resp = sender.send_request(req).await?;
-        Ok(resp.map(|b| b.boxed()))
+        // Fails if the server can't reach the destination, among others. The
+        // task above logs the reason.
+        match sender.send_request(req).await {
+            Ok(resp) => Ok(resp.map(|b| b.boxed())),
+            Err(_) => Ok(Self::create_error_response(StatusCode::SERVICE_UNAVAILABLE)),
+        }
     }
 
     fn extract_target_address(
