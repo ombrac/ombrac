@@ -291,7 +291,7 @@ pub(crate) fn client_config(server: SocketAddr, pki: &PkiPaths) -> QuicClientCfg
     config
 }
 
-async fn echo_server() -> Address {
+pub(crate) async fn echo_server() -> Address {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {

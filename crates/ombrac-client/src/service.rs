@@ -523,7 +523,7 @@ async fn quic_client_from_config(config: &ServiceConfig) -> io::Result<QuicClien
         quic_config.resolver = Some(server_resolver(config));
     }
 
-    quic_config.enable_zero_rtt = transport_cfg.zero_rtt.unwrap_or(false);
+    quic_config.enable_zero_rtt = transport_cfg.zero_rtt.unwrap_or(true);
     if let Some(protocols) = &transport_cfg.alpn_protocols {
         quic_config.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
     }

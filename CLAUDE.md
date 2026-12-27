@@ -138,7 +138,7 @@ Both `ombrac-client` and `ombrac-server` share the same feature structure:
 
 The layout of the hello, the proof in it and the refusals must stay the same in later versions, so that both sides can explain a mismatch.
 
-**0-RTT (`zero_rtt` on both sides, `tls` or `m-tls`):** when the client reconnects, hello and requests go along with the handshake. The TLS exporter is not available then, so the binding comes from the 0-RTT keys. Sessions can be used once, which rules out replays. If the server does not know the session, `ombrac-quic` closes the connection and the client connects again without 0-RTT.
+**0-RTT (`zero_rtt`, on by default, `tls` or `m-tls`):** when the client reconnects, hello and requests go along with the handshake. The TLS exporter is not available then, so the binding comes from the 0-RTT keys. Sessions can be used once, which rules out replays. If the server does not know the session, `ombrac-quic` closes the connection and the client connects again without 0-RTT. `TunnelStream` keeps what the application has written until then, and sends it again (`connection/early.rs`).
 
 **Per-request (stream mode):**
 1. Client opens new bidirectional stream → sends `ClientMessage::Connect(address)`

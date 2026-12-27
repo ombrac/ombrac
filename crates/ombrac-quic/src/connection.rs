@@ -670,6 +670,11 @@ impl Connection {
         conn.inner.channel_binding()
     }
 
+    /// Whether the handshake is not complete yet, so that data is sent with 0-RTT
+    pub fn is_handshaking(&self) -> bool {
+        self.0.state.lock("is_handshaking").inner.is_handshaking()
+    }
+
     /// Whether this connection was closed because the peer did not accept 0-RTT data
     ///
     /// Nothing that was sent has reached the application of the peer then.

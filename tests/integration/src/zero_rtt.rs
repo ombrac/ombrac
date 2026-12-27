@@ -13,7 +13,7 @@ use ombrac_client::connection::ClientConnection;
 use ombrac_transport::quic;
 
 use crate::network::Network;
-use crate::reconnect::{SECRET, client_config, kill, start_server};
+use crate::reconnect::{SECRET, client_config, echo_server, kill, start_server};
 use crate::tls_modes::{PkiPaths, generate_pki};
 
 /// A destination that counts its visitors.
@@ -125,5 +125,78 @@ async fn a_server_that_does_not_know_the_session_is_asked_again() {
     lose_connection(&client).await;
     visit(&client, &target).await;
     assert_eq!(client.metrics().snapshot().reconnect_attempts, 3);
+    kill(server).await;
+}
+
+/// An application that has sent data already does not notice either.
+#[tokio::test]
+#[ntest::timeout(60000)]
+async fn data_that_the_server_did_not_accept_is_sent_again() {
+    const LONG: usize = 300_000;
+
+    let pki = generate_pki();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server = start_server(&socket, &pki, SECRET);
+    let network = Arc::new(Network::default());
+    let addr = network.clone().start(socket.local_addr().unwrap()).await;
+    let target = echo_server().await;
+    let client = Arc::new(connect(addr, &pki).await);
+
+    lose_connection(&client).await;
+    kill(server).await;
+    let server = start_server(&socket, &pki, SECRET);
+    network.mute_server.store(true, Ordering::Relaxed);
+
+    let mut requests = tokio::task::JoinSet::new();
+    for number in 0..12u8 {
+        let mut stream = client.open_early(target.clone()).await.unwrap();
+        let data = vec![number; if number == 0 { LONG } else { 1000 }];
+        stream.write_all(&data[..500]).await.unwrap();
+        requests.spawn(async move {
+            // Some only read, some have ended already, and some write until the end.
+            // The halves are in different tasks for some, and in one for others.
+            let mut answer = Vec::new();
+            match number % 3 {
+                0 => {
+                    let (mut reader, mut writer) = tokio::io::split(stream);
+                    let expected = data.clone();
+                    let written = tokio::spawn(async move {
+                        for piece in data[500..].chunks(10_000) {
+                            writer.write_all(piece).await.unwrap();
+                            tokio::time::sleep(Duration::from_millis(3)).await;
+                        }
+                        writer.shutdown().await.unwrap();
+                    });
+                    reader.read_to_end(&mut answer).await.unwrap();
+                    written.await.unwrap();
+                    assert!(answer == expected, "request {number}");
+                }
+                1 => {
+                    stream.write_all(&data[500..]).await.unwrap();
+                    stream.shutdown().await.unwrap();
+                    stream.read_to_end(&mut answer).await.unwrap();
+                    assert!(answer == data, "request {number}");
+                }
+                _ => {
+                    // Nobody reads while this is sent again.
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    stream.write_all(&data[500..]).await.unwrap();
+                    stream.shutdown().await.unwrap();
+                    stream.read_to_end(&mut answer).await.unwrap();
+                    assert!(answer == data, "request {number}");
+                }
+            }
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(client.metrics().snapshot().reconnect_attempts, 1);
+    network.mute_server.store(false, Ordering::Relaxed);
+
+    while let Some(request) = requests.join_next().await {
+        request.unwrap();
+    }
+    let metrics = client.metrics().snapshot();
+    assert_eq!(metrics.reconnect_attempts, 2);
+    assert_eq!(metrics.streams_failed, 0);
     kill(server).await;
 }

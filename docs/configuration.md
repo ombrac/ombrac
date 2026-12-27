@@ -67,9 +67,11 @@ Servers that share a `tls_key` must not be reachable at the same address. Each o
 
 ## 0-RTT
 
-A client that has lost its connection first waits a round trip for the server to answer, and then sends the request. With `zero_rtt` on **both** sides it sends the request right away, if it was connected to this server before. On a link with 200 ms, a page opens 200 ms earlier after a phone has slept.
+A client that has lost its connection sends its next request together with the handshake, if it was connected to this server before. Otherwise it would first wait a round trip for the server to answer. On a link with 200 ms, a page opens 200 ms earlier after a phone has slept.
 
-The server accepts such a request only once, so nobody can record it and make the server repeat it. A server that was restarted does not accept it at all. The client then connects again without 0-RTT, and requests that did not wait for the server fail, see [Fast open](#fast-open).
+A server that was restarted does not know the client any more, and does not accept such a request. The client then connects again and sends it a second time. Applications only notice that it takes a round trip longer than without 0-RTT.
+
+The server accepts such a request only once, so a recording of it is worth nothing. There is one exception: somebody who controls the network can hold back the packets of the client and send a copy first. The server then gets the first data of a connection from the copy, and once more from the client. HTTPS and everything else with its own encryption is not affected, but an unencrypted HTTP request could be carried out twice. To rule that out, set `transport.zero_rtt` to `false` on either side.
 
 The client uses 0-RTT only if it verifies the certificate of the server, so not with `insecure`.
 
@@ -107,7 +109,7 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
     "tls_mode": "tls",
     "tls_cert": "fullchain.pem",
     "tls_key": "privkey.pem",
-    "zero_rtt": false,
+    "zero_rtt": true,
     "congestion": "bbr",
     "idle_timeout": 30000,
     "keep_alive": 8000,
@@ -138,7 +140,7 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
 | `tls_cert` | string | Server TLS certificate path (PEM) | |
 | `tls_key` | string | Server TLS private key path (PEM) | |
 | `ca_cert` | string | CA certificate for mTLS client verification | |
-| `zero_rtt` | bool | Send requests together with the handshake when reconnecting; see [0-RTT](#0-rtt) | `false` |
+| `zero_rtt` | bool | Send requests together with the handshake when reconnecting; see [0-RTT](#0-rtt) | `true` |
 | `alpn_protocols` | string or list | ALPN protocols, such as `"h3"` or `["h3", "h2"]` | `h3` |
 | `congestion` | string | `bbr`, `cubic`, or `newreno` | `bbr` |
 | `cwnd_init` | integer | Initial congestion window (bytes) | |
@@ -189,7 +191,7 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
   "transport": {
     "tls_mode": "tls",
     "ca_cert": "ca.pem",
-    "zero_rtt": false,
+    "zero_rtt": true,
     "congestion": "bbr",
     "idle_timeout": 30000,
     "keep_alive": 8000
@@ -231,7 +233,7 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
 | `client_key` | string | Client private key path for mTLS | |
 | `server_name` | string | TLS server name override | *(derived from `server`)* |
 | `bind` | string | Local address to bind the QUIC transport | |
-| `zero_rtt` | bool | Send requests together with the handshake when reconnecting; see [0-RTT](#0-rtt) | `false` |
+| `zero_rtt` | bool | Send requests together with the handshake when reconnecting; see [0-RTT](#0-rtt) | `true` |
 | `alpn_protocols` | string or list | ALPN protocols, such as `"h3"` or `["h3", "h2"]` | `h3` |
 | `congestion` | string | `bbr`, `cubic`, or `newreno` | `bbr` |
 | `cwnd_init` | integer | Initial congestion window (bytes) | |

@@ -99,6 +99,14 @@ pub trait Connection: Send + Sync + 'static {
     /// To be called by a server when the client has authenticated.
     fn trust_peer(&self) {}
 
+    /// Whether the server may still not accept what is sent now.
+    ///
+    /// Once this is `false`, [`early_data_rejected`](Self::early_data_rejected)
+    /// says whether it has.
+    fn is_early(&self) -> bool {
+        false
+    }
+
     /// Whether the connection was closed because the server did not accept what
     /// was sent before it had answered.
     ///

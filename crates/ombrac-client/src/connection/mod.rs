@@ -1,5 +1,6 @@
 #[cfg(feature = "datagram")]
 mod datagram;
+mod early;
 mod stream;
 
 use std::future::Future;
@@ -11,6 +12,7 @@ use std::time::Duration;
 use arc_swap::{ArcSwap, Guard};
 use bytes::Bytes;
 use futures::StreamExt;
+use futures::future::{BoxFuture, FutureExt};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard};
 use tokio::time::Instant;
@@ -25,6 +27,8 @@ use ombrac::protocol::{
 };
 use ombrac_macros::{debug, error, warn};
 use ombrac_transport::{Connection, Initiator, Stream};
+
+use early::{Early, RequestState};
 
 pub use stream::TunnelStream;
 
@@ -193,13 +197,14 @@ where
         &self,
         dest_addr: Address,
     ) -> io::Result<TunnelStream<C::Stream>> {
-        let mut stream = self.open_early(dest_addr.clone()).await?;
+        let request = connect_request(dest_addr)?;
+        let mut stream = self.send_request(&request).await?;
         match stream.connected().await {
             Ok(()) => Ok(stream),
             // The connection was lost, maybe long before. That shows only now if the
             // server was restarted. It has got nothing but the request, so ask again.
             Err(e) if e.kind() == io::ErrorKind::NotConnected => {
-                let mut stream = self.open_early(dest_addr).await?;
+                let mut stream = self.send_request(&request).await?;
                 stream.connected().await?;
                 Ok(stream)
             }
@@ -212,18 +217,42 @@ where
     ///
     /// Data can be written right away. If the server can't reach the
     /// destination, reading from the stream fails with the reason.
-    pub async fn open_early(&self, dest_addr: Address) -> io::Result<TunnelStream<C::Stream>> {
-        let request = ClientMessage::Connect(ClientConnect { address: dest_addr });
-        let request = &encode_message(&request)?;
+    pub async fn open_early(
+        self: &Arc<Self>,
+        dest_addr: Address,
+    ) -> io::Result<TunnelStream<C::Stream>> {
+        let request = connect_request(dest_addr)?;
+        let (stream, connection) = self.open_stream(&request, &[]).await?;
+        let early = Early::new(EarlyRequest {
+            client: self.clone(),
+            connection,
+            request,
+        });
+        Ok(TunnelStream::new(stream, early, self.metrics()))
+    }
 
-        let stream = self
-            .with_retry(|conn| async move {
-                let mut stream = conn.open_bidirectional().await?;
-                stream.write_all(request).await?;
-                Ok(stream)
-            })
-            .await?;
-        Ok(TunnelStream::new(stream, self.metrics()))
+    /// Sends a request, for somebody who waits for the answer and asks again.
+    async fn send_request(&self, request: &Bytes) -> io::Result<TunnelStream<C::Stream>> {
+        let (stream, _) = self.open_stream(request, &[]).await?;
+        Ok(TunnelStream::new(stream, Early::Done, self.metrics()))
+    }
+
+    /// Opens a stream that starts with a request and some data.
+    async fn open_stream(
+        &self,
+        request: &Bytes,
+        data: &[Bytes],
+    ) -> io::Result<(C::Stream, Arc<C>)> {
+        self.with_retry(|conn| async move {
+            let conn = Guard::into_inner(conn);
+            let mut stream = conn.open_bidirectional().await?;
+            stream.write_all(request).await?;
+            for piece in data {
+                stream.write_all(piece).await?;
+            }
+            Ok((stream, conn))
+        })
+        .await
     }
 
     /// Gets a reference to the current connection.
@@ -403,6 +432,51 @@ where
             }
         });
         Ok(())
+    }
+}
+
+fn connect_request(address: Address) -> io::Result<Bytes> {
+    encode_message(&ClientMessage::Connect(ClientConnect { address }))
+}
+
+/// A request that may have been sent with 0-RTT.
+struct EarlyRequest<T, C>
+where
+    T: Initiator<Connection = C>,
+    C: Connection,
+{
+    client: Arc<ClientConnection<T, C>>,
+    connection: Arc<C>,
+    request: Bytes,
+}
+
+impl<T, C> early::Request<C::Stream> for EarlyRequest<T, C>
+where
+    T: Initiator<Connection = C>,
+    C: Connection,
+{
+    fn state(&self) -> RequestState {
+        // In this order, as the server may answer in between.
+        if self.connection.is_early() {
+            RequestState::Undecided
+        } else if self.connection.early_data_rejected() {
+            RequestState::Rejected
+        } else {
+            RequestState::Decided
+        }
+    }
+
+    fn send_again(&self, data: early::Data) -> BoxFuture<'static, io::Result<C::Stream>> {
+        let client = self.client.clone();
+        let request = self.request.clone();
+        async move {
+            let (mut stream, _) = client.open_stream(&request, &data.pieces).await?;
+            if data.is_complete {
+                stream.shutdown().await?;
+            }
+            Ok(stream)
+        }
+        .boxed()
     }
 }
 

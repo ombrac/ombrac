@@ -119,14 +119,9 @@ impl Config {
                 .set_certificate_verifier(Arc::new(cert_verifier::NullVerifier));
         }
 
-        if self.enable_zero_rtt {
-            if self.skip_server_verification {
-                // Requests would go to anybody who has answered the last time.
-                warn!("0-rtt is not used, as it needs tls certificate verification");
-            } else {
-                tls_config.enable_early_data = true;
-            }
-        }
+        // Without verification, requests would go to anybody who has answered the
+        // last time.
+        tls_config.enable_early_data = self.enable_zero_rtt && !self.skip_server_verification;
 
         Ok(tls_config)
     }
