@@ -26,6 +26,9 @@ use crate::tls_modes::{PkiPaths, generate_pki};
 
 const SECRET: Secret = [7; 32];
 
+/// How long the server that can be switched off takes to accept a secret.
+const ANSWER_DELAY: Duration = Duration::from_millis(300);
+
 fn somewhere() -> Address {
     Address::try_from("192.0.2.1:80").unwrap()
 }
@@ -34,6 +37,7 @@ fn somewhere() -> Address {
 
 struct Switch {
     up: AtomicBool,
+    refuses: AtomicBool,
     connection: Mutex<Option<MockConnection>>,
 }
 
@@ -73,12 +77,17 @@ impl Initiator for Unreliable {
     }
 }
 
-/// Accepts connections and any secret. Nothing answers to requests.
+/// Accepts connections, and after some time any secret. Nothing answers to
+/// requests.
 async fn serve(acceptor: MockAcceptor, switch: Arc<Switch>) {
     while let Ok(connection) = acceptor.accept().await {
         let mut stream = connection.accept_bidirectional().await.unwrap();
         let len = stream.read_u32().await.unwrap() as usize;
         stream.read_exact(&mut vec![0; len]).await.unwrap();
+        tokio::time::sleep(ANSWER_DELAY).await;
+        if switch.refuses.load(Ordering::Relaxed) {
+            continue;
+        }
         let answer = protocol::encode(&ServerAuthResponse::Ok).unwrap();
         stream.write_u32(answer.len() as u32).await.unwrap();
         stream.write_all(&answer).await.unwrap();
@@ -93,6 +102,7 @@ async fn connect() -> (
     let (inner, acceptor) = mock_transport_pair();
     let switch = Arc::new(Switch {
         up: AtomicBool::new(true),
+        refuses: AtomicBool::new(false),
         connection: Mutex::new(None),
     });
     tokio::spawn(serve(acceptor, switch.clone()));
@@ -168,6 +178,43 @@ async fn a_new_network_ends_the_backoff() {
     client.rebind().await.unwrap();
     request.await.unwrap().unwrap();
     assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn requests_do_not_wait_for_the_answer_to_the_secret() {
+    let (client, switch) = connect().await;
+    switch.off();
+    switch.on();
+
+    let start = Instant::now();
+    let (first, second) = tokio::join!(
+        client.open_early(somewhere()),
+        client.open_early(somewhere())
+    );
+    first.unwrap();
+    second.unwrap();
+    assert!(start.elapsed() < ANSWER_DELAY);
+    assert_eq!(client.metrics().snapshot().reconnect_attempts, 1);
+    assert_eq!(client.metrics().snapshot().reconnect_succeeded, 0);
+    tokio::time::sleep(2 * ANSWER_DELAY).await;
+    assert_eq!(client.metrics().snapshot().reconnect_succeeded, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_that_refuses_is_not_asked_all_the_time() {
+    let (client, switch) = connect().await;
+    switch.off();
+    switch.on();
+    switch.refuses.store(true, Ordering::Relaxed);
+
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(60) {
+        let result = client.open_bidirectional(somewhere()).await;
+        result.map(drop).unwrap_err();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let attempts = client.metrics().snapshot().reconnect_attempts;
+    assert!((5..12).contains(&attempts), "{attempts} attempts");
 }
 
 // --- With QUIC ---
@@ -253,7 +300,7 @@ async fn a_restarted_server_is_noticed_at_once() {
     let start = Instant::now();
     echo(&client, &target).await.unwrap();
     assert!(start.elapsed() < Duration::from_secs(5));
-    assert_eq!(client.metrics().snapshot().reconnect_succeeded, 1);
+    assert_eq!(client.metrics().snapshot().reconnect_attempts, 1);
     kill(server).await;
 }
 
