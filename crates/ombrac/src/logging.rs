@@ -8,8 +8,8 @@ use crate::config::LoggingConfig;
 ///
 /// This setup directs logs to `stdout`.
 pub fn init_for_binary(config: &LoggingConfig) {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(config.log_level.as_deref().unwrap_or("info")));
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(config.log_level()));
 
     let (non_blocking_writer, _guard) = tracing_appender::non_blocking(std::io::stdout());
     std::mem::forget(_guard); // Keep the guard alive for the duration of the program.

@@ -79,7 +79,7 @@ ombrac-macros     (log macros, which do nothing when the `tracing` feature is of
 
 ### `crates/ombrac`
 
-Protocol layer: proofs of the shared secret (`auth.rs`) and the wire format (`protocol.rs`) with `ClientHello`, `ClientConnect`, `ServerConnectResponse`, `UdpPacket`, and `Address`. Messages are serialized with `bincode` and framed with length-delimited codec (`codec.rs`). UDP fragmentation/reassembly lives in `reassembly.rs`.
+Protocol layer: proofs of the shared secret (`auth.rs`) and the wire format (`protocol.rs`) with `ClientHello`, `ClientConnect`, `ServerConnectResponse`, `UdpPacket`, and `Address`. Messages are serialized with `bincode` and framed with length-delimited codec (`codec.rs`). UDP fragmentation/reassembly lives in `reassembly.rs`. What the configurations of client and server have in common is in `config.rs`, and the logs of the binaries in `logging.rs`, both behind features.
 
 ### `crates/ombrac-transport`
 
@@ -151,7 +151,7 @@ The layout of the hello, the proof in it and the refusals must stay the same in 
 
 ### Config
 
-Both binaries support a JSON config file (`-c config.json`) or CLI flags. Config structs are in `config/mod.rs` (`ServiceConfig`, `TransportConfig`, `EndpointConfig`). TLS modes: `tls` (built-in public CAs or custom CA), `m-tls` (mutual TLS), `insecure`.
+Both binaries support a JSON config file (`-c config.json`) or CLI flags. Each section (`TransportConfig`, `EndpointConfig`, `ConnectionConfig`) is one struct in `config/mod.rs`, read from the file with `serde` and from the command line with `clap`. For a new option, add the field, its line in `or`, which merges the sources, and its default. Client and server declare the QUIC options separately: in a nested struct (`#[serde(flatten)]`), misspelt fields would no longer be reported. TLS modes: `tls` (built-in public CAs or custom CA), `m-tls` (mutual TLS), `insecure`.
 
 ### Cross-compilation
 

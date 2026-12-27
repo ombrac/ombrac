@@ -1,9 +1,9 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
+use ombrac::config::{DEFAULT_IDLE_TIMEOUT, DEFAULT_KEEP_ALIVE, default_alpn_protocols};
 use ombrac_transport::quic::{
     Congestion, DEFAULT_SEND_WINDOW, DEFAULT_STREAM_RECEIVE_WINDOW, deserialize_alpn_protocols,
 };
@@ -11,15 +11,24 @@ use ombrac_transport::quic::{
 pub mod cli;
 pub mod json;
 
-#[derive(Deserialize, Serialize, Debug, Clone, Default)]
+#[cfg(feature = "tracing")]
+pub use ombrac::config::LoggingConfig;
+pub use ombrac::config::TlsMode;
+
+/// Where applications connect to. Read from the configuration file and the
+/// command line, like the sections below.
+#[derive(clap::Args, Deserialize, Serialize, Debug, Clone, Default)]
+#[command(next_help_heading = "Endpoint")]
 pub struct EndpointConfig {
     /// The address to bind for the HTTP/HTTPS server
     #[cfg(feature = "endpoint-http")]
+    #[arg(long, value_name = "ADDR")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http: Option<SocketAddr>,
 
     /// The address to bind for the SOCKS server
     #[cfg(feature = "endpoint-socks")]
+    #[arg(long, value_name = "ADDR")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub socks: Option<SocketAddr>,
 
@@ -27,42 +36,70 @@ pub struct EndpointConfig {
     /// the destination, if that is a domain. Saves a round trip, but a failure
     /// shows as a connection that is reset [default: true]
     #[cfg(any(feature = "endpoint-http", feature = "endpoint-socks"))]
+    #[arg(long, value_name = "BOOL")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fast_open: Option<bool>,
 }
 
-#[derive(Deserialize, Serialize, Debug, Clone)]
+impl EndpointConfig {
+    /// Takes what is set here, and the rest from `base`.
+    fn or(self, base: Self) -> Self {
+        // Without endpoints there are no fields.
+        let _ = &base;
+        Self {
+            #[cfg(feature = "endpoint-http")]
+            http: self.http.or(base.http),
+            #[cfg(feature = "endpoint-socks")]
+            socks: self.socks.or(base.socks),
+            #[cfg(any(feature = "endpoint-http", feature = "endpoint-socks"))]
+            fast_open: self.fast_open.or(base.fast_open),
+        }
+    }
+}
+
+/// Transport configuration for the QUIC connection
+#[derive(clap::Args, Deserialize, Serialize, Debug, Clone)]
+#[command(next_help_heading = "Transport")]
 #[serde(rename_all = "snake_case")]
 pub struct TransportConfig {
     /// The address to bind for transport
+    #[arg(long, value_name = "ADDR")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bind: Option<SocketAddr>,
 
     /// Name of the server to connect (derived from `server` if not provided)
+    #[arg(long, value_name = "STR")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server_name: Option<String>,
 
     /// Set the TLS mode for the connection
+    #[arg(long, value_enum)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls_mode: Option<TlsMode>,
 
-    /// Path to the Certificate Authority (CA) certificate file
+    /// Path to the certificate of the Certificate Authority (CA) that the server
+    /// has its certificate from. Without it, the built-in public CAs are trusted
+    #[arg(long, value_name = "FILE")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ca_cert: Option<PathBuf>,
 
     /// Path to the client's TLS certificate for mTLS
+    #[arg(long, value_name = "FILE")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_cert: Option<PathBuf>,
 
     /// Path to the client's TLS private key for mTLS
+    #[arg(long, value_name = "FILE")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_key: Option<PathBuf>,
 
     /// Send requests together with the handshake when reconnecting (0-RTT) [default: true]
+    #[arg(long, value_name = "BOOL")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zero_rtt: Option<bool>,
 
     /// Application-Layer protocol negotiation (ALPN) protocols [default: h3]
+    #[arg(long, value_name = "PROTOCOLS", value_delimiter = ',')]
     #[serde(
         default,
         deserialize_with = "deserialize_alpn_protocols",
@@ -71,38 +108,70 @@ pub struct TransportConfig {
     pub alpn_protocols: Option<Vec<Vec<u8>>>,
 
     /// Congestion control algorithm to use (e.g. bbr, cubic, newreno) [default: bbr]
+    #[arg(long, value_name = "ALGORITHM")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub congestion: Option<Congestion>,
 
     /// Initial congestion window size in bytes
+    #[arg(long, value_name = "NUM")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwnd_init: Option<u64>,
 
     /// Maximum idle time (in milliseconds) before closing the connection [default: 30000]
+    #[arg(long, value_name = "TIME")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idle_timeout: Option<u64>,
 
     /// Keep-alive interval (in milliseconds) [default: 8000]
+    #[arg(long, value_name = "TIME")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep_alive: Option<u64>,
 
     /// Maximum number of bidirectional streams that can be open simultaneously [default: 100]
+    #[arg(long, value_name = "NUM")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_streams: Option<u64>,
 
     /// Maximum bytes (per stream) the peer may send before the application reads them.
     /// Streams only get as much as they need. Caps single-stream throughput at
     /// roughly `window / RTT` [default: 67108864]
+    #[arg(long, value_name = "BYTES")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_receive_window: Option<u64>,
 
     /// Maximum bytes (whole connection) the peer may send before the application reads them [default: unlimited]
+    #[arg(long, value_name = "BYTES")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receive_window: Option<u64>,
 
     /// Maximum unacknowledged bytes (whole connection) to buffer for sending [default: 67108864]
+    #[arg(long, value_name = "BYTES")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub send_window: Option<u64>,
+}
+
+impl TransportConfig {
+    /// Takes what is set here, and the rest from `base`.
+    fn or(self, base: Self) -> Self {
+        Self {
+            bind: self.bind.or(base.bind),
+            server_name: self.server_name.or(base.server_name),
+            tls_mode: self.tls_mode.or(base.tls_mode),
+            ca_cert: self.ca_cert.or(base.ca_cert),
+            client_cert: self.client_cert.or(base.client_cert),
+            client_key: self.client_key.or(base.client_key),
+            zero_rtt: self.zero_rtt.or(base.zero_rtt),
+            alpn_protocols: self.alpn_protocols.or(base.alpn_protocols),
+            congestion: self.congestion.or(base.congestion),
+            cwnd_init: self.cwnd_init.or(base.cwnd_init),
+            idle_timeout: self.idle_timeout.or(base.idle_timeout),
+            keep_alive: self.keep_alive.or(base.keep_alive),
+            max_streams: self.max_streams.or(base.max_streams),
+            stream_receive_window: self.stream_receive_window.or(base.stream_receive_window),
+            receive_window: self.receive_window.or(base.receive_window),
+            send_window: self.send_window.or(base.send_window),
+        }
+    }
 }
 
 impl Default for TransportConfig {
@@ -110,49 +179,22 @@ impl Default for TransportConfig {
         Self {
             bind: None,
             server_name: None,
-            tls_mode: Some(TlsMode::Tls),
+            tls_mode: Some(TlsMode::default()),
             ca_cert: None,
             client_cert: None,
             client_key: None,
             zero_rtt: Some(true),
-            alpn_protocols: Some(vec!["h3".into()]),
+            alpn_protocols: Some(default_alpn_protocols()),
             congestion: Some(Congestion::Bbr),
             cwnd_init: None,
-            idle_timeout: Some(30000),
-            keep_alive: Some(8000),
+            idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
+            keep_alive: Some(DEFAULT_KEEP_ALIVE),
             max_streams: Some(100),
             stream_receive_window: Some(DEFAULT_STREAM_RECEIVE_WINDOW),
             receive_window: None,
             send_window: Some(DEFAULT_SEND_WINDOW),
         }
     }
-}
-
-#[cfg(feature = "tracing")]
-#[derive(Deserialize, Serialize, Debug, Clone)]
-#[serde(rename_all = "snake_case")]
-pub struct LoggingConfig {
-    /// Logging level (e.g., INFO, WARN, ERROR) [default: INFO]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub log_level: Option<String>,
-}
-
-#[cfg(feature = "tracing")]
-impl Default for LoggingConfig {
-    fn default() -> Self {
-        Self {
-            log_level: Some("INFO".to_string()),
-        }
-    }
-}
-
-#[derive(ValueEnum, Clone, Debug, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "kebab-case")]
-pub enum TlsMode {
-    #[default]
-    Tls,
-    MTls,
-    Insecure,
 }
 
 /// Final service configuration with all defaults applied
@@ -194,110 +236,47 @@ impl ConfigBuilder {
     }
 
     /// Merge JSON configuration into the builder
-    pub fn merge_json(mut self, json_config: json::JsonConfig) -> Self {
-        if let Some(secret) = json_config.secret {
-            self.secret = Some(secret);
+    pub fn merge_json(mut self, json: json::JsonConfig) -> Self {
+        self.secret = json.secret.or(self.secret);
+        self.server = json.server.or(self.server);
+        self.auth_option = json.auth_option.or(self.auth_option);
+        if let Some(endpoint) = json.endpoint {
+            self.endpoint = endpoint.or(self.endpoint);
         }
-        if let Some(server) = json_config.server {
-            self.server = Some(server);
-        }
-        if let Some(auth_option) = json_config.auth_option {
-            self.auth_option = Some(auth_option);
-        }
-        if let Some(endpoint) = json_config.endpoint {
-            self.endpoint = Self::merge_endpoint(self.endpoint, endpoint);
-        }
-        if let Some(transport) = json_config.transport {
-            self.transport = Self::merge_transport(self.transport, transport);
+        if let Some(transport) = json.transport {
+            self.transport = transport.or(self.transport);
         }
         #[cfg(feature = "tracing")]
-        {
-            if let Some(logging) = json_config.logging {
-                self.logging = Self::merge_logging(self.logging, logging);
-            }
+        if let Some(logging) = json.logging {
+            self.logging = logging.or(self.logging);
         }
         self
     }
 
     /// Merge CLI configuration into the builder (CLI overrides JSON)
-    pub fn merge_cli(mut self, cli_config: cli::CliConfig) -> Self {
-        if let Some(secret) = cli_config.secret {
-            self.secret = Some(secret);
+    pub fn merge_cli(self, cli: cli::CliConfig) -> Self {
+        Self {
+            secret: cli.secret.or(self.secret),
+            server: cli.server.or(self.server),
+            auth_option: cli.auth_option.or(self.auth_option),
+            endpoint: cli.endpoint.or(self.endpoint),
+            transport: cli.transport.or(self.transport),
+            #[cfg(feature = "tracing")]
+            logging: cli.logging.or(self.logging),
         }
-        if let Some(server) = cli_config.server {
-            self.server = Some(server);
-        }
-        if let Some(auth_option) = cli_config.auth_option {
-            self.auth_option = Some(auth_option);
-        }
-        self.endpoint = Self::merge_endpoint(self.endpoint, cli_config.endpoint);
-        self.transport = Self::merge_transport(self.transport, cli_config.transport);
-        #[cfg(feature = "tracing")]
-        {
-            self.logging = Self::merge_logging(self.logging, cli_config.logging);
-        }
-        self
     }
 
     /// Build the final ServiceConfig, validating required fields
     pub fn build(self) -> Result<ServiceConfig, String> {
-        let secret = self
-            .secret
-            .ok_or_else(|| "missing required field: secret".to_string())?;
-        let server = self
-            .server
-            .ok_or_else(|| "missing required field: server".to_string())?;
-
         Ok(ServiceConfig {
-            secret,
-            server,
+            secret: self.secret.ok_or("missing required field: secret")?,
+            server: self.server.ok_or("missing required field: server")?,
             auth_option: self.auth_option,
             endpoint: self.endpoint,
             transport: self.transport,
             #[cfg(feature = "tracing")]
             logging: self.logging,
         })
-    }
-
-    fn merge_endpoint(_base: EndpointConfig, _override_config: EndpointConfig) -> EndpointConfig {
-        EndpointConfig {
-            #[cfg(feature = "endpoint-http")]
-            http: _override_config.http.or(_base.http),
-            #[cfg(feature = "endpoint-socks")]
-            socks: _override_config.socks.or(_base.socks),
-            #[cfg(any(feature = "endpoint-http", feature = "endpoint-socks"))]
-            fast_open: _override_config.fast_open.or(_base.fast_open),
-        }
-    }
-
-    fn merge_transport(base: TransportConfig, override_config: TransportConfig) -> TransportConfig {
-        TransportConfig {
-            bind: override_config.bind.or(base.bind),
-            server_name: override_config.server_name.or(base.server_name),
-            tls_mode: override_config.tls_mode.or(base.tls_mode),
-            ca_cert: override_config.ca_cert.or(base.ca_cert),
-            client_cert: override_config.client_cert.or(base.client_cert),
-            client_key: override_config.client_key.or(base.client_key),
-            zero_rtt: override_config.zero_rtt.or(base.zero_rtt),
-            alpn_protocols: override_config.alpn_protocols.or(base.alpn_protocols),
-            congestion: override_config.congestion.or(base.congestion),
-            cwnd_init: override_config.cwnd_init.or(base.cwnd_init),
-            idle_timeout: override_config.idle_timeout.or(base.idle_timeout),
-            keep_alive: override_config.keep_alive.or(base.keep_alive),
-            max_streams: override_config.max_streams.or(base.max_streams),
-            stream_receive_window: override_config
-                .stream_receive_window
-                .or(base.stream_receive_window),
-            receive_window: override_config.receive_window.or(base.receive_window),
-            send_window: override_config.send_window.or(base.send_window),
-        }
-    }
-
-    #[cfg(feature = "tracing")]
-    fn merge_logging(base: LoggingConfig, override_config: LoggingConfig) -> LoggingConfig {
-        LoggingConfig {
-            log_level: override_config.log_level.or(base.log_level),
-        }
     }
 }
 
@@ -319,33 +298,15 @@ impl Default for ConfigBuilder {
 /// A `ServiceConfig` ready to use, or an error if required fields are missing.
 #[cfg(feature = "binary")]
 pub fn load() -> Result<ServiceConfig, Box<dyn std::error::Error>> {
-    use clap::Parser;
-    let cli_args = cli::Args::parse();
+    let args = <cli::Args as clap::Parser>::parse();
     let mut builder = ConfigBuilder::new();
-
-    // Load JSON config if specified
-    if let Some(config_path) = &cli_args.config {
-        let content = json::read_file(config_path)?;
-        builder = builder.merge_json(json::JsonConfig::from_json_str(&content)?);
-        // Logging starts later, as its level is part of the configuration.
-        for field in json::unknown_fields(&content) {
-            eprintln!("warning: unknown field '{field}' in the configuration is ignored");
-        }
+    if let Some(path) = &args.config {
+        builder = builder.merge_json(ombrac::config::load_file(path)?);
     }
-
-    // Merge CLI overrides
-    let cli_config = cli::CliConfig {
-        secret: cli_args.secret,
-        server: cli_args.server,
-        auth_option: cli_args.auth_option,
-        endpoint: cli_args.endpoint.into_endpoint_config(),
-        transport: cli_args.transport.into_transport_config(),
-        #[cfg(feature = "tracing")]
-        logging: cli_args.logging.into_logging_config(),
-    };
-    builder = builder.merge_cli(cli_config);
-
-    builder.build().map_err(|e| e.into())
+    builder
+        .merge_cli(args.overrides)
+        .build()
+        .map_err(Into::into)
 }
 
 /// Loads configuration from a JSON string.
@@ -365,7 +326,7 @@ pub fn load_from_json(json_str: &str) -> Result<ServiceConfig, Box<dyn std::erro
     ConfigBuilder::new()
         .merge_json(json_config)
         .build()
-        .map_err(|e| e.into())
+        .map_err(Into::into)
 }
 
 /// Loads configuration from a JSON file.
@@ -387,7 +348,7 @@ pub fn load_from_file(
     ConfigBuilder::new()
         .merge_json(json_config)
         .build()
-        .map_err(|e| e.into())
+        .map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -644,15 +605,7 @@ mod tests {
         ]);
         let cfg = ConfigBuilder::new()
             .merge_json(json)
-            .merge_cli(cli::CliConfig {
-                secret: args.secret,
-                server: args.server,
-                auth_option: args.auth_option,
-                endpoint: args.endpoint.into_endpoint_config(),
-                transport: args.transport.into_transport_config(),
-                #[cfg(feature = "tracing")]
-                logging: args.logging.into_logging_config(),
-            })
+            .merge_cli(args.overrides)
             .build()
             .unwrap();
 
