@@ -16,7 +16,6 @@ required-features = ["binary"]
 
 [lib]
 name = "ombrac_server"
-crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
 default = ["tracing"]
@@ -42,18 +41,9 @@ binary = [
     "dep:tracing-subscriber"
 ]
 
-ffi = [
-    "tracing",
-    "datagram",
-    "dep:tracing-appender",
-    "dep:tracing-subscriber"
-]
-
 full = [
     "tracing",
-    "datagram",
-    "dep:tracing-appender",
-    "dep:tracing-subscriber"
+    "datagram"
 ]
 
 [dependencies]
@@ -62,10 +52,8 @@ ombrac-macros = { workspace = true }
 ombrac-transport = { workspace = true, features = ["quic"] }
 
 bytes = { workspace = true }
-blake3 = { workspace = true }
 bincode = { workspace = true }
 futures = { workspace = true }
-arc-swap = { workspace = true }
 thiserror = { workspace = true }
 rand = { workspace = true, features = ["thread_rng"] }
 serde = { workspace = true, features = ["derive"] }
@@ -86,9 +74,6 @@ mimalloc = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full", "test-util"] }
-
-[build-dependencies]
-cbindgen = { workspace = true }
 
 [lints]
 workspace = true

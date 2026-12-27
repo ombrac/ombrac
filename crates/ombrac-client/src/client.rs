@@ -125,6 +125,9 @@ where
 
     /// Closes the connection to the server.
     pub async fn close(&self) {
+        // It would connect again otherwise.
+        #[cfg(feature = "datagram")]
+        self.shutdown_token.cancel();
         self.connection.close().await
     }
 

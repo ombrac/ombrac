@@ -22,6 +22,7 @@ pub struct TransportConfig {
     pub(crate) max_idle_timeout: Option<VarInt>,
     pub(crate) stream_receive_window: VarInt,
     pub(crate) receive_window: VarInt,
+    pub(crate) untrusted_receive_window: VarInt,
     pub(crate) send_window: u64,
     pub(crate) send_fairness: bool,
 
@@ -115,6 +116,23 @@ impl TransportConfig {
     pub fn receive_window(&mut self, value: VarInt) -> &mut Self {
         self.receive_window = value;
         self
+    }
+
+    /// Limits [`receive_window()`](Self::receive_window) until [`Connection::trust_peer()`] is
+    /// called
+    ///
+    /// Anybody can connect to a server and send data on many streams that nobody reads yet. This
+    /// is how much of that it keeps. Not limited by default.
+    ///
+    /// [`Connection::trust_peer()`]: crate::Connection::trust_peer
+    pub fn untrusted_receive_window(&mut self, value: VarInt) -> &mut Self {
+        self.untrusted_receive_window = value;
+        self
+    }
+
+    /// The receive window that connections start with
+    pub(crate) fn initial_receive_window(&self) -> VarInt {
+        self.receive_window.min(self.untrusted_receive_window)
     }
 
     /// Maximum number of bytes retained from application writes across all streams of a connection
@@ -360,6 +378,7 @@ impl Default for TransportConfig {
             max_idle_timeout: Some(VarInt(30_000)),
             stream_receive_window: STREAM_RWND.into(),
             receive_window: VarInt::MAX,
+            untrusted_receive_window: VarInt::MAX,
             send_window: (8 * STREAM_RWND).into(),
             send_fairness: true,
 
@@ -396,6 +415,7 @@ impl fmt::Debug for TransportConfig {
             max_idle_timeout,
             stream_receive_window,
             receive_window,
+            untrusted_receive_window,
             send_window,
             send_fairness,
             packet_threshold,
@@ -424,6 +444,7 @@ impl fmt::Debug for TransportConfig {
             .field("max_idle_timeout", max_idle_timeout)
             .field("stream_receive_window", stream_receive_window)
             .field("receive_window", receive_window)
+            .field("untrusted_receive_window", untrusted_receive_window)
             .field("send_window", send_window)
             .field("send_fairness", send_fairness)
             .field("packet_threshold", packet_threshold)

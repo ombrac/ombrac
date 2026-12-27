@@ -212,8 +212,9 @@ impl<C: Connection> DatagramTunnel<C> {
         };
 
         // Reassemble packet if fragmented
+        let is_fragment = matches!(packet, UdpPacket::Fragmented { .. });
         let reassembled = self.reassembler.process(packet).await?;
-        if reassembled.is_some() {
+        if is_fragment && reassembled.is_some() {
             self.metrics
                 .counters()
                 .reassemblies_completed
@@ -406,7 +407,7 @@ impl<C: Connection> DownstreamHandler<C> {
                             let data = Bytes::copy_from_slice(&buf[..len]);
                             self.downstream_bytes.fetch_add(len as u64, Ordering::Relaxed);
 
-                            if let Err(_err) = self.process_and_send_datagram(address, data).await {
+                            if let Err(_err) = self.send_datagrams(address, data).await {
                                 warn!("failed to send packet to client, {_err}");
                             }
                         },
@@ -419,25 +420,20 @@ impl<C: Connection> DownstreamHandler<C> {
         }
     }
 
-    /// Processes a packet and sends it to the client connection without fragmentation.
+    /// Sends a UDP packet to the client.
     ///
-    /// The packet is sent as-is, allowing the application layer (e.g., QUIC)
-    /// to handle MTU discovery and packet sizing. This ensures proper PMTUD
-    /// behavior and optimal performance.
-    async fn process_and_send_datagram(&self, address: Address, data: Bytes) -> io::Result<()> {
-        let packet = UdpPacket::Unfragmented {
-            session_id: self.session_id,
-            address,
-            data,
+    /// Fails if it is too large, see [`UdpPacket::encode_datagrams`].
+    async fn send_datagrams(&self, address: Address, data: Bytes) -> io::Result<()> {
+        let max_size = self.connection.max_datagram_size();
+        let datagrams = UdpPacket::encode_datagrams(self.session_id, address, data, max_size)?;
+        let send = async {
+            for datagram in datagrams {
+                self.connection.send_datagram(datagram).await?;
+            }
+            Ok(())
         };
-        Self::send_datagram(&self.connection, packet).await?;
-        Ok(())
-    }
-
-    async fn send_datagram(connection: &Arc<C>, packet: UdpPacket) -> io::Result<()> {
-        let data = packet.encode()?;
         // Add timeout to prevent permanent blocking
-        tokio::time::timeout(DATAGRAM_SEND_TIMEOUT, connection.send_datagram(data))
+        tokio::time::timeout(DATAGRAM_SEND_TIMEOUT, send)
             .await
             .map_err(|_| {
                 io::Error::new(

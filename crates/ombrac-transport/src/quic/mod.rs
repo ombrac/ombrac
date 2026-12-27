@@ -331,6 +331,23 @@ impl crate::Connection for ombrac_quic::Connection {
         ombrac_quic::Connection::max_datagram_size(self)
     }
 
+    fn binding(&self) -> io::Result<[u8; 32]> {
+        self.channel_binding()
+            .map_err(|_| io::Error::other("the handshake is not complete"))
+    }
+
+    fn trust_peer(&self) {
+        ombrac_quic::Connection::trust_peer(self);
+    }
+
+    fn is_early(&self) -> bool {
+        self.is_handshaking()
+    }
+
+    fn early_data_rejected(&self) -> bool {
+        self.zero_rtt_rejected()
+    }
+
     fn id(&self) -> usize {
         ombrac_quic::Connection::stable_id(self)
     }

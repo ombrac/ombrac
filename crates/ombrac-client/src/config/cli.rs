@@ -76,10 +76,6 @@ pub struct CliEndpointConfig {
     #[cfg(any(feature = "endpoint-http", feature = "endpoint-socks"))]
     #[clap(long, value_name = "BOOL", help_heading = "Endpoint")]
     pub fast_open: Option<bool>,
-
-    #[cfg(feature = "endpoint-tun")]
-    #[clap(flatten)]
-    pub tun: Option<CliTunConfig>,
 }
 
 impl CliEndpointConfig {
@@ -92,53 +88,6 @@ impl CliEndpointConfig {
             socks: self.socks,
             #[cfg(any(feature = "endpoint-http", feature = "endpoint-socks"))]
             fast_open: self.fast_open,
-            #[cfg(feature = "endpoint-tun")]
-            tun: self.tun.map(|t| t.into_tun_config()),
-        }
-    }
-}
-
-/// CLI-specific TUN configuration
-#[cfg(feature = "endpoint-tun")]
-#[derive(Parser, Debug, Clone, Default)]
-pub struct CliTunConfig {
-    /// Use a pre-existing TUN device by providing its file descriptor
-    /// `tun_ipv4`, `tun_ipv6`, and `tun_mtu` will be ignored
-    #[clap(long, help_heading = "Endpoint", value_name = "FD")]
-    pub tun_fd: Option<i32>,
-
-    /// The IPv4 address and subnet for the TUN device, in CIDR notation
-    #[clap(long, help_heading = "Endpoint", value_name = "CIDR")]
-    pub tun_ipv4: Option<String>,
-
-    /// The IPv6 address and subnet for the TUN device, in CIDR notation
-    #[clap(long, help_heading = "Endpoint", value_name = "CIDR")]
-    pub tun_ipv6: Option<String>,
-
-    /// The Maximum Transmission Unit (MTU) for the TUN device. [default: 1500]
-    #[clap(long, help_heading = "Endpoint", value_name = "MTU")]
-    pub tun_mtu: Option<u16>,
-
-    /// The IPv4 address pool for the built-in fake DNS server, in CIDR notation. [default: 198.18.0.0/16]
-    #[clap(long, help_heading = "Endpoint", value_name = "CIDR")]
-    pub fake_dns: Option<String>,
-
-    /// Disable UDP traffic to port 443
-    #[clap(long, help_heading = "Endpoint", value_name = "BOOL")]
-    pub disable_udp_443: Option<bool>,
-}
-
-#[cfg(feature = "endpoint-tun")]
-impl CliTunConfig {
-    /// Convert CLI TUN config to internal TunConfig
-    pub fn into_tun_config(self) -> crate::config::TunConfig {
-        crate::config::TunConfig {
-            tun_fd: self.tun_fd,
-            tun_ipv4: self.tun_ipv4,
-            tun_ipv6: self.tun_ipv6,
-            tun_mtu: self.tun_mtu,
-            fake_dns: self.fake_dns,
-            disable_udp_443: self.disable_udp_443,
         }
     }
 }
@@ -171,7 +120,7 @@ pub struct CliTransportConfig {
     #[clap(long, help_heading = "Transport", value_name = "FILE")]
     pub client_key: Option<PathBuf>,
 
-    /// Enable 0-RTT for faster connection establishment
+    /// Send requests together with the handshake when reconnecting (0-RTT) [default: true]
     #[clap(long, help_heading = "Transport", value_name = "BOOL")]
     pub zero_rtt: Option<bool>,
 

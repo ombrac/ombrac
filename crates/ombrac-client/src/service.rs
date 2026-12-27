@@ -38,8 +38,7 @@ pub enum Error {
 #[cfg(any(
     feature = "endpoint-default",
     feature = "endpoint-socks",
-    feature = "endpoint-http",
-    feature = "endpoint-tun"
+    feature = "endpoint-http"
 ))]
 macro_rules! require_config {
     ($config_opt:expr, $field_name:expr) => {
@@ -131,7 +130,7 @@ impl OmbracClient {
 
         info!("binding udp socket to {}", transport.local_addr()?);
 
-        let secret = *blake3::hash(config.secret.as_bytes()).as_bytes();
+        let secret = ombrac::auth::derive_secret(&config.secret);
         let client = Arc::new(
             Client::new(
                 transport,
@@ -163,23 +162,6 @@ impl OmbracClient {
             _handles.push(Self::spawn_endpoint(
                 "SOCKS",
                 Self::endpoint_socks_accept_loop(
-                    config.clone(),
-                    client.clone(),
-                    shutdown_tx.subscribe(),
-                ),
-            ));
-        }
-
-        // Start TUN endpoint if configured
-        #[cfg(feature = "endpoint-tun")]
-        if let Some(tun_config) = &config.endpoint.tun
-            && (tun_config.tun_ipv4.is_some()
-                || tun_config.tun_ipv6.is_some()
-                || tun_config.tun_fd.is_some())
-        {
-            _handles.push(Self::spawn_endpoint(
-                "TUN",
-                Self::endpoint_tun_accept_loop(
                     config.clone(),
                     client.clone(),
                     shutdown_tx.subscribe(),
@@ -256,8 +238,7 @@ impl OmbracClient {
     #[cfg(any(
         feature = "endpoint-default",
         feature = "endpoint-socks",
-        feature = "endpoint-http",
-        feature = "endpoint-tun"
+        feature = "endpoint-http"
     ))]
     fn spawn_endpoint(
         _name: &'static str,
@@ -312,114 +293,6 @@ impl OmbracClient {
             .await
             .map_err(|e| Error::Endpoint(format!("socks server failed to run: {}", e)))
     }
-
-    #[cfg(feature = "endpoint-tun")]
-    async fn endpoint_tun_accept_loop(
-        config: Arc<ServiceConfig>,
-        ombrac: Arc<Client<QuicClient, QuicConnection>>,
-        shutdown_rx: broadcast::Receiver<()>,
-    ) -> Result<()> {
-        // The TCP/IP stack of the endpoint takes more time than the tunnel, so
-        // it gets a thread of its own. The relays stay with the connection.
-        let relays = tokio::runtime::Handle::current();
-        let thread = Worker::spawn("ombrac-tun")?;
-        thread
-            .run(Self::run_tun_endpoint(config, ombrac, relays, shutdown_rx))
-            .await?
-    }
-
-    #[cfg(feature = "endpoint-tun")]
-    async fn run_tun_endpoint(
-        config: Arc<ServiceConfig>,
-        ombrac: Arc<Client<QuicClient, QuicConnection>>,
-        relays: tokio::runtime::Handle,
-        mut shutdown_rx: broadcast::Receiver<()>,
-    ) -> Result<()> {
-        use crate::endpoint::tun::{AsyncDevice, DEFAULT_MTU, Tun, TunConfig};
-
-        let config = require_config!(config.endpoint.tun.as_ref(), "endpoint.tun")?;
-
-        let device = match config.tun_fd {
-            Some(fd) => {
-                #[cfg(not(windows))]
-                unsafe {
-                    AsyncDevice::from_fd(fd)?
-                }
-
-                #[cfg(windows)]
-                return Err(Error::Config(
-                    "'tun_fd' option is not supported on Windows.".to_string(),
-                ));
-            }
-            None => {
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                {
-                    let device = {
-                        use std::str::FromStr;
-
-                        let mut builder = tun_rs::DeviceBuilder::new();
-                        builder = builder.mtu(config.tun_mtu.unwrap_or(DEFAULT_MTU));
-
-                        if let Some(ip_str) = &config.tun_ipv4 {
-                            let ip = ipnet::Ipv4Net::from_str(ip_str).map_err(|e| {
-                                Error::Config(format!("failed to parse ipv4 cidr '{ip_str}': {e}"))
-                            })?;
-                            builder = builder.ipv4(ip.addr(), ip.netmask(), None);
-                        }
-
-                        if let Some(ip_str) = &config.tun_ipv6 {
-                            let ip = ipnet::Ipv6Net::from_str(ip_str).map_err(|e| {
-                                Error::Config(format!("failed to parse ipv6 cidr '{ip_str}': {e}"))
-                            })?;
-                            builder = builder.ipv6(ip.addr(), ip.netmask());
-                        }
-
-                        builder.build_async().map_err(|e| {
-                            Error::Endpoint(format!("failed to build tun device: {e}"))
-                        })?
-                    };
-
-                    info!(
-                        "starting tun endpoint, name: {:?}, mtu: {:?}, ip: {:?}",
-                        device.name(),
-                        device.mtu(),
-                        device.addresses()
-                    );
-
-                    device
-                }
-
-                #[cfg(any(target_os = "android", target_os = "ios"))]
-                {
-                    return Err(Error::Config(
-                        "creating a new tun device is not supported on this platform. A pre-configured 'tun_fd' must be provided.".to_string()
-                    ));
-                }
-            }
-        };
-
-        let mut tun_config = TunConfig::default();
-        if let Some(pool) = fake_dns_pool(config)? {
-            tun_config.fakedns_cidr = pool;
-        }
-        // A device passed in as `tun_fd` was set up by someone else, and
-        // `tun_mtu` is documented to be ignored for it.
-        if config.tun_fd.is_none() {
-            tun_config.mtu = config.tun_mtu.unwrap_or(DEFAULT_MTU);
-        }
-        if let Some(value) = config.disable_udp_443 {
-            tun_config.disable_udp_443 = value;
-        };
-
-        let tun = Tun::new(tun_config.into(), ombrac).relays_on(relays);
-        let shutdown_signal = async {
-            let _ = shutdown_rx.recv().await;
-        };
-
-        tun.accept_loop(device, shutdown_signal)
-            .await
-            .map_err(|e| Error::Endpoint(format!("tun device runtime error: {}", e)))
-    }
 }
 
 /// The host in `host:port`. An IPv6 address comes without its brackets, as
@@ -431,20 +304,6 @@ fn host_of(server: &str) -> Option<&str> {
             .and_then(|host| host.strip_suffix(']'))
             .unwrap_or(host),
     )
-}
-
-/// The addresses that the TUN endpoint makes up for domains, if they are configured.
-#[cfg(feature = "endpoint-tun")]
-fn fake_dns_pool(config: &crate::config::TunConfig) -> Result<Option<ipnet::Ipv4Net>> {
-    let Some(value) = &config.fake_dns else {
-        return Ok(None);
-    };
-    match value.parse() {
-        Ok(pool) => Ok(Some(pool)),
-        Err(e) => Err(Error::Config(format!(
-            "failed to parse fake_dns cidr '{value}': {e}"
-        ))),
-    }
 }
 
 /// Looks up the server, and orders its addresses by how well they fit to the
@@ -465,29 +324,9 @@ async fn lookup_server(server: &str, bind: Option<SocketAddr>) -> io::Result<Vec
 fn server_resolver(config: &ServiceConfig) -> Resolver {
     let server = config.server.clone();
     let bind = config.transport.bind;
-    // If the system sends its DNS queries through our own TUN device, the answer is
-    // an address that only means something there. Then the last one is used again.
-    #[cfg(feature = "endpoint-tun")]
-    let fake = match &config.endpoint.tun {
-        Some(tun) => fake_dns_pool(tun)
-            .ok()
-            .flatten()
-            .or_else(|| Some(crate::endpoint::tun::TunConfig::default().fakedns_cidr)),
-        None => None,
-    };
-
     Resolver::new(move || {
         let server = server.clone();
-        async move {
-            #[allow(unused_mut)]
-            let mut addrs = lookup_server(&server, bind).await?;
-            #[cfg(feature = "endpoint-tun")]
-            if let Some(fake) = fake {
-                let fake = ipnet::IpNet::from(fake);
-                addrs.retain(|addr| !fake.contains(&addr.ip()));
-            }
-            Ok(addrs)
-        }
+        async move { lookup_server(&server, bind).await }
     })
 }
 
@@ -523,7 +362,7 @@ async fn quic_client_from_config(config: &ServiceConfig) -> io::Result<QuicClien
         quic_config.resolver = Some(server_resolver(config));
     }
 
-    quic_config.enable_zero_rtt = transport_cfg.zero_rtt.unwrap_or(false);
+    quic_config.enable_zero_rtt = transport_cfg.zero_rtt.unwrap_or(true);
     if let Some(protocols) = &transport_cfg.alpn_protocols {
         quic_config.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
     }
@@ -558,9 +397,9 @@ async fn quic_client_from_config(config: &ServiceConfig) -> io::Result<QuicClien
         TlsMode::Insecure => {
             warn!("================================================================");
             warn!("TLS IS IN INSECURE MODE — SERVER CERTIFICATE VERIFICATION DISABLED.");
-            warn!("Traffic is encrypted, but the server identity is NOT validated.");
-            warn!("An attacker on the network path can impersonate the server.");
-            warn!("Use this mode only for local development and CI.");
+            warn!("Only the secret shows whether this is the right server. Somebody");
+            warn!("who answers in its place can try to guess the secret, so it has");
+            warn!("to be long and random. Use certificates outside of tests.");
             warn!("================================================================");
             quic_config.skip_server_verification = true;
         }

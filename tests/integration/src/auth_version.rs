@@ -1,155 +1,222 @@
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-    use std::time::Duration;
+//! What a server answers to a client, and what the client makes of it.
 
-    use bytes::Bytes;
-    use tests_support::mock_transport::mock_transport_pair;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::sync::broadcast;
+use std::io;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::Arc;
+use std::time::Duration;
 
-    use ombrac::codec::ClientMessage;
-    use ombrac::protocol::{ClientHello, PROTOCOL_VERSION, Secret, ServerAuthResponse, encode};
-    use ombrac_server::config::ConnectionConfig;
-    use ombrac_server::connection::ConnectionAcceptor;
-    use ombrac_transport::{Connection, Initiator};
+use bytes::Bytes;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::sync::broadcast;
 
-    fn random_secret() -> Secret {
-        use rand::Rng;
-        let mut secret = [0u8; 32];
-        rand::rng().fill_bytes(&mut secret);
-        secret
-    }
+use ombrac::auth;
+use ombrac::codec::{ClientMessage, encode_message};
+use ombrac::protocol::{
+    self, ClientHello, PROTOCOL_VERSION, Refusal, Secret, ServerAuthResponse, decode,
+};
+use ombrac_client::client::Client;
+use ombrac_server::config::ConnectionConfig;
+use ombrac_server::connection::ConnectionAcceptor;
+use ombrac_transport::quic::client::{Client as QuicClient, Config as QuicClientCfg};
+use ombrac_transport::quic::server::{Config as QuicServerCfg, Server as QuicServer};
+use ombrac_transport::{Acceptor, Connection, Initiator};
+use tests_support::mock_transport::{MockInitiator, mock_transport_pair};
 
-    /// Write a single length-delimited frame (4-byte big-endian length + payload).
-    async fn write_frame<W: AsyncWriteExt + Unpin>(w: &mut W, payload: &[u8]) {
-        let len = payload.len() as u32;
-        w.write_all(&len.to_be_bytes()).await.unwrap();
-        w.write_all(payload).await.unwrap();
-        w.flush().await.unwrap();
-    }
+const SECRET: Secret = [7; 32];
 
-    /// Read a single length-delimited frame.
-    async fn read_frame<R: AsyncReadExt + Unpin>(r: &mut R) -> Vec<u8> {
-        let mut len_buf = [0u8; 4];
-        r.read_exact(&mut len_buf).await.unwrap();
-        let len = u32::from_be_bytes(len_buf) as usize;
-        let mut payload = vec![0u8; len];
-        r.read_exact(&mut payload).await.unwrap();
-        payload
-    }
+/// Starts a server, which runs as long as the returned sender exists.
+fn serve(config: ConnectionConfig) -> (MockInitiator, broadcast::Sender<()>) {
+    let (initiator, acceptor) = mock_transport_pair();
+    let (shutdown, shutdown_rx) = broadcast::channel(1);
+    tokio::spawn(async move {
+        let acceptor = ConnectionAcceptor::with_config(acceptor, SECRET, Arc::new(config));
+        let _ = acceptor.accept_loop(shutdown_rx).await;
+    });
+    (initiator, shutdown)
+}
 
-    /// A wrong protocol version should result in the server closing the stream
-    /// (either an error or EOF — no `Ok` auth response).
-    #[tokio::test]
-    #[ntest::timeout(30000)]
-    async fn test_handshake_wrong_version_rejected() {
-        let (initiator, acceptor) = mock_transport_pair();
-        let secret = random_secret();
+/// Sends a hello, and returns the answer. There is none if the server just
+/// closes the connection.
+async fn answer_to<C: Connection>(
+    connection: &C,
+    version: u8,
+    proof: [u8; 32],
+) -> Option<ServerAuthResponse> {
+    let hello = ClientMessage::Hello(ClientHello {
+        version,
+        proof,
+        options: Bytes::new(),
+    });
+    let mut stream = connection.open_bidirectional().await.unwrap();
+    let hello = encode_message(&hello).unwrap();
+    stream.write_all(&hello).await.unwrap();
+    let answer = read_message(&mut stream).await.ok()?;
+    Some(decode(&answer).unwrap())
+}
 
-        let (_shutdown_tx, shutdown_rx) = broadcast::channel(1);
-        tokio::spawn(async move {
-            let acceptor = ConnectionAcceptor::new(acceptor, secret);
-            let _ = acceptor.accept_loop(shutdown_rx).await;
-        });
+async fn read_message(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
+    let mut message = vec![0; stream.read_u32().await? as usize];
+    stream.read_exact(&mut message).await?;
+    Ok(message)
+}
 
-        // Connect at the raw transport level and send a wrong-version hello.
-        let conn = initiator.connect().await.unwrap();
-        let mut stream = Connection::open_bidirectional(&conn).await.unwrap();
+#[tokio::test(start_paused = true)]
+async fn both_sides_prove_that_they_know_the_secret() {
+    let (initiator, _shutdown) = serve(Default::default());
+    let connection = initiator.connect().await.unwrap();
+    let binding = connection.binding().unwrap();
+    let proof = auth::client_proof(&SECRET, &binding);
+    assert_eq!(
+        answer_to(&connection, PROTOCOL_VERSION, proof).await,
+        Some(ServerAuthResponse::Ok {
+            proof: auth::server_proof(&SECRET, &binding)
+        })
+    );
+}
 
-        let bad_hello = ClientMessage::Hello(ClientHello {
-            version: 0x00, // wrong version
-            secret,
-            options: Bytes::new(),
-        });
-        let payload = encode(&bad_hello).unwrap();
-        write_frame(&mut stream, &payload).await;
+#[tokio::test(start_paused = true)]
+async fn a_client_without_the_secret_gets_no_answer() {
+    let (initiator, _shutdown) = serve(Default::default());
+    let other = initiator.connect().await.unwrap().binding().unwrap();
 
-        tokio::time::sleep(Duration::from_millis(200)).await;
-
-        // The server should either close the stream (EOF) or send an Err frame.
-        // In either case, it must NOT send ServerAuthResponse::Ok.
-        let mut tmp = [0u8; 128];
-        let n = stream.read(&mut tmp).await.unwrap_or(0);
-
-        if n >= 5 {
-            // Try to decode what the server sent.
-            let frame_len = u32::from_be_bytes([tmp[0], tmp[1], tmp[2], tmp[3]]) as usize;
-            if n >= 4 + frame_len {
-                let body = &tmp[4..4 + frame_len];
-                if let Ok(resp) = ombrac::protocol::decode::<ServerAuthResponse>(body) {
-                    assert_ne!(
-                        resp,
-                        ServerAuthResponse::Ok,
-                        "server must not accept a wrong-version client"
-                    );
-                }
-            }
+    type Prove = fn(&auth::Binding) -> auth::Proof;
+    let attempts: [Prove; 3] = [
+        |binding| auth::client_proof(&[8; 32], binding),
+        // Sends back what the server has to answer
+        |binding| auth::server_proof(&SECRET, binding),
+        // This is what version 1 sent
+        |_| SECRET,
+    ];
+    for prove in attempts {
+        for version in [1, PROTOCOL_VERSION, 3] {
+            let connection = initiator.connect().await.unwrap();
+            let proof = prove(&connection.binding().unwrap());
+            assert_eq!(answer_to(&connection, version, proof).await, None);
         }
-        // If n == 0 the server closed the stream — also acceptable.
     }
 
-    /// The correct version with a matching secret must result in
-    /// `ServerAuthResponse::Ok`.
-    #[tokio::test]
-    #[ntest::timeout(30000)]
-    async fn test_handshake_correct_version_manual() {
-        let (initiator, acceptor) = mock_transport_pair();
-        let secret = random_secret();
+    // A proof that was made for another connection
+    let connection = initiator.connect().await.unwrap();
+    let proof = auth::client_proof(&SECRET, &other);
+    let answer = answer_to(&connection, PROTOCOL_VERSION, proof).await;
+    assert_eq!(answer, None);
+}
 
-        let (_shutdown_tx, shutdown_rx) = broadcast::channel(1);
-        tokio::spawn(async move {
-            let acceptor = ConnectionAcceptor::new(acceptor, secret);
-            let _ = acceptor.accept_loop(shutdown_rx).await;
-        });
+/// Later versions keep the first message as it is, so this is what they get.
+#[tokio::test(start_paused = true)]
+async fn a_client_of_another_version_is_told_so() {
+    let (initiator, _shutdown) = serve(Default::default());
+    let connection = initiator.connect().await.unwrap();
+    let proof = auth::client_proof(&SECRET, &connection.binding().unwrap());
+    let answer = answer_to(&connection, 3, proof).await;
+    let refusal = Refusal::Version(PROTOCOL_VERSION);
+    assert_eq!(answer, Some(ServerAuthResponse::Err(refusal)));
+}
 
-        let conn = initiator.connect().await.unwrap();
-        let mut stream = Connection::open_bidirectional(&conn).await.unwrap();
+#[tokio::test(start_paused = true)]
+async fn a_client_too_many_is_told_so() {
+    let (initiator, _shutdown) = serve(ConnectionConfig {
+        max_connections: Some(1),
+        ..Default::default()
+    });
+    let initiator = Arc::new(initiator);
+    let _first = Client::new(initiator.clone(), SECRET, None).await.unwrap();
 
-        let hello = ClientMessage::Hello(ClientHello {
-            version: PROTOCOL_VERSION,
-            secret,
-            options: Bytes::new(),
-        });
-        let payload = encode(&hello).unwrap();
-        write_frame(&mut stream, &payload).await;
+    let error = Client::new(initiator.clone(), SECRET, None).await.map(drop);
+    let error = error.unwrap_err();
+    assert!(
+        error.to_string().contains("limit of connections"),
+        "{error}"
+    );
 
-        // Read the server's auth response frame.
-        let response_bytes = read_frame(&mut stream).await;
-        let resp: ServerAuthResponse =
-            ombrac::protocol::decode(&response_bytes).expect("server should send a valid response");
+    let error = Client::new(initiator, [8; 32], None).await.map(drop);
+    let error = error.unwrap_err();
+    assert!(error.to_string().contains("same secret"), "{error}");
+}
 
-        assert_eq!(
-            resp,
-            ServerAuthResponse::Ok,
-            "correct version + secret should be accepted"
-        );
-    }
+/// A client that connects but never opens the authentication stream must be
+/// disconnected once the authentication timeout elapses.
+#[tokio::test(start_paused = true)]
+async fn a_client_that_says_nothing_is_disconnected() {
+    let (initiator, _shutdown) = serve(ConnectionConfig {
+        auth_timeout_secs: Some(1),
+        ..Default::default()
+    });
+    let connection = initiator.connect().await.unwrap();
 
-    /// A client that connects but never opens the authentication stream must be
-    /// disconnected once the authentication timeout elapses.
-    #[tokio::test]
-    #[ntest::timeout(30000)]
-    async fn test_connection_without_auth_stream_times_out() {
-        let (initiator, acceptor) = mock_transport_pair();
-        let config = ConnectionConfig {
-            auth_timeout_secs: Some(1),
-            ..Default::default()
+    // Fails only once the server drops its side of the connection.
+    let result = tokio::time::timeout(Duration::from_secs(5), connection.accept_bidirectional())
+        .await
+        .expect("server kept an unauthenticated connection past the auth timeout");
+    assert!(result.is_err());
+}
+
+// --- With QUIC, and without certificates ---
+
+async fn insecure_server() -> QuicServer {
+    let mut config = QuicServerCfg::default();
+    config.enable_self_signed = true;
+    config.alpn_protocols = vec![b"h3".to_vec()];
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    QuicServer::new(socket, config).await.unwrap()
+}
+
+fn insecure_client(server: SocketAddr) -> QuicClient {
+    let mut config = QuicClientCfg::new(server, "localhost".to_string());
+    config.skip_server_verification = true;
+    config.alpn_protocols = vec![b"h3".to_vec()];
+    QuicClient::new(config).unwrap()
+}
+
+/// Somebody who controls the network can answer in place of the server, and
+/// pass on all that the client says. That must not get him anywhere.
+#[tokio::test]
+#[ntest::timeout(30000)]
+async fn nobody_can_get_in_between() {
+    let server = insecure_server().await;
+    let server_addr = server.local_addr().unwrap();
+    let (_shutdown, shutdown_rx) = broadcast::channel(1);
+    let acceptor = ConnectionAcceptor::new(server, SECRET);
+    let metrics = acceptor.metrics();
+    tokio::spawn(async move { acceptor.accept_loop(shutdown_rx).await });
+
+    let direct = Client::new(insecure_client(server_addr), SECRET, None).await;
+    direct.expect("nobody is in between");
+
+    let attacker = insecure_server().await;
+    let attacker_addr = attacker.local_addr().unwrap();
+    let attack = tokio::spawn(async move {
+        // What the client says does not convince the server.
+        let from_client = attacker.accept().await.unwrap();
+        let mut client = from_client.accept_bidirectional().await.unwrap();
+        let hello = read_message(&mut client).await.unwrap();
+        let to_server = insecure_client(server_addr).connect().await.unwrap();
+        let mut server = to_server.open_bidirectional().await.unwrap();
+        server.write_u32(hello.len() as u32).await.unwrap();
+        server.write_all(&hello).await.unwrap();
+        read_message(&mut server).await.unwrap_err();
+        from_client.close(0u32.into(), b"");
+
+        // And what the attacker can answer does not convince the client.
+        let from_client = attacker.accept().await.unwrap();
+        let mut client = from_client.accept_bidirectional().await.unwrap();
+        let hello = read_message(&mut client).await.unwrap();
+        let ClientMessage::Hello(ClientHello { proof, .. }) = decode(&hello).unwrap() else {
+            panic!("expected a hello");
         };
+        let answer = protocol::encode(&ServerAuthResponse::Ok { proof }).unwrap();
+        client.write_u32(answer.len() as u32).await.unwrap();
+        client.write_all(&answer).await.unwrap();
+        let _ = client.read_u8().await;
+    });
 
-        let (_shutdown_tx, shutdown_rx) = broadcast::channel(1);
-        tokio::spawn(async move {
-            let acceptor =
-                ConnectionAcceptor::with_config(acceptor, random_secret(), Arc::new(config));
-            let _ = acceptor.accept_loop(shutdown_rx).await;
-        });
+    let error = Client::new(insecure_client(attacker_addr), SECRET, None).await;
+    let error = error.map(drop).unwrap_err();
+    assert!(error.to_string().contains("same secret"), "{error}");
+    assert_eq!(metrics.snapshot().connections_auth_failed, 1);
 
-        let conn = initiator.connect().await.unwrap();
-
-        // Fails only once the server drops its side of the connection.
-        let result = tokio::time::timeout(Duration::from_secs(5), conn.accept_bidirectional())
-            .await
-            .expect("server kept an unauthenticated connection past the auth timeout");
-        assert!(result.is_err());
-    }
+    let error = Client::new(insecure_client(attacker_addr), SECRET, None).await;
+    let error = error.map(drop).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+    attack.await.unwrap();
 }

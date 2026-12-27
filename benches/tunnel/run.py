@@ -33,10 +33,6 @@ CLIENT_IP, SERVER_IP = "10.99.0.1", "10.99.0.2"
 TARGET = f"{SERVER_IP}:9000"
 TUNNEL = f"{SERVER_IP}:7000"
 SOCKS = "127.0.0.1:1080"
-# The TUN endpoint refuses private destinations, so its target has a public
-# address. It only exists inside the namespaces.
-PUBLIC_IP = "11.0.0.1"
-TUN_CIDR = "10.98.0.1/24"
 # A plain TCP download between these two competes with the tunnel in the share
 # cases. Its own addresses give it its own route, and so its own congestion control.
 RIVAL_CLIENT_IP, RIVAL_SERVER_IP = "10.99.1.1", "10.99.1.2"
@@ -86,12 +82,6 @@ def direct():
 
 def bare_quic():
     return None, None, ["--quic", f"{SERVER_IP}:9443", "--ca", WORK / "ca.pem"]
-
-
-def ombrac_tun(binaries=BIN):
-    server, client, _ = ombrac(binaries)
-    client = [*client[:client.index("--socks")], *client[client.index("--socks") + 2:]]
-    return server, [*client, "--tun-ipv4", TUN_CIDR], []
 
 
 def ombrac(binaries=BIN):
@@ -186,8 +176,6 @@ SUBJECTS = {
     "quinn": bare_quic,
     "ombrac": ombrac,
     "ombrac-base": lambda: ombrac(BASE),
-    "ombrac-tun": ombrac_tun,
-    "ombrac-tun-base": lambda: ombrac_tun(BASE),
     "hysteria2": hysteria,
     "tuic": lambda: tuic("cubic"),
     "tuic-bbr": lambda: tuic("bbr"),
@@ -362,20 +350,6 @@ def network(scenario, seed, processes, cpus):
         remove_namespaces()
 
 
-def route_through_tun():
-    """Sends traffic for the public address into the TUN device of the client."""
-    sh("ip", "-n", SERVER_NS, "addr", "add", f"{PUBLIC_IP}/32", "dev", "lo")
-    deadline = time.monotonic() + 5
-    while True:
-        try:
-            sh("ip", "-n", CLIENT_NS, "route", "add", PUBLIC_IP, "dev", tun_device())
-            return
-        except (RuntimeError, StopIteration):
-            if time.monotonic() > deadline:
-                raise RuntimeError("the TUN device did not appear") from None
-            time.sleep(0.05)
-
-
 def add_rival(congestion):
     """Prepares the plain TCP download of the share cases and returns its target."""
     sh("ip", "-n", CLIENT_NS, "addr", "add", f"{RIVAL_CLIENT_IP}/32", "dev", CLIENT_DEV)
@@ -385,12 +359,6 @@ def add_rival(congestion):
     sh("ip", "-n", SERVER_NS, "route", "add", RIVAL_CLIENT_IP, "dev", SERVER_DEV,
        "src", RIVAL_SERVER_IP, "congctl", congestion)
     return f"{RIVAL_SERVER_IP}:9000"
-
-
-def tun_device():
-    links = json.loads(sh("ip", "-n", CLIENT_NS, "-j", "addr"))
-    ip = TUN_CIDR.split("/")[0]
-    return next(l["ifname"] for l in links for a in l["addr_info"] if a.get("local") == ip)
 
 
 def kernel_drops():
@@ -438,12 +406,8 @@ def run_once(scenario, subject, case, repeat, opts):
             time.sleep(0.5)
             command = in_ns(CLIENT_NS, opts.cpus_client, client)
             tunnel["client"] = processes.start("client", command)
-        address = TARGET
-        if subject.startswith("ombrac-tun"):
-            route_through_tun()
-            address = f"{PUBLIC_IP}:9000"
 
-        route = ["--target", address, *route]
+        route = ["--target", TARGET, *route]
         sh(*in_ns(CLIENT_NS, opts.cpus_tools, [tool, "wait", *route]))
         before = {side: usage(p) for side, p in tunnel.items()}
         name, *args = CASES[case](opts)
@@ -488,7 +452,7 @@ def command_run(opts):
         if not shutil.which(tool):
             sys.exit(f"{tool} is not installed")
     needed = [BIN / name for name in ("tunnel-bench", "ombrac-client", "ombrac-server")]
-    if {"ombrac-base", "ombrac-tun-base"} & set(opts.subjects):
+    if "ombrac-base" in opts.subjects:
         needed += [BASE / name for name in ("ombrac-client", "ombrac-server")]
     for path in needed:
         if not path.exists():
@@ -615,7 +579,9 @@ def command_report(opts):
                 lambda ok: spread([r["jitter_ms"] for r in ok], 2),
             ]
         print("| --- |" + " --: |" * (len(columns) + 1))
-        for subject in sorted(rows, key=list(SUBJECTS).index):
+        # Old results can have subjects that no longer exist.
+        order = list(SUBJECTS)
+        for subject in sorted(rows, key=lambda s: order.index(s) if s in order else len(order)):
             ok = [r for r in rows[subject] if "error" not in r and not r.get("failed_streams")]
             bad = len(rows[subject]) - len(ok)
             runs = f"{len(ok)}" + (f" ({bad} failed)" if bad else "")

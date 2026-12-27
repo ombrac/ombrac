@@ -1,5 +1,6 @@
 #[cfg(feature = "datagram")]
 mod datagram;
+mod early;
 mod stream;
 
 use std::future::Future;
@@ -10,19 +11,24 @@ use std::time::Duration;
 
 use arc_swap::{ArcSwap, Guard};
 use bytes::Bytes;
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
+use futures::future::{BoxFuture, FutureExt};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard};
 use tokio::time::Instant;
 use tokio_util::codec::Framed;
 
+use ombrac::auth::{self, Binding};
 use ombrac::codec::{ClientMessage, encode_message, length_codec};
 use ombrac::metrics::Metrics;
 use ombrac::protocol::{
-    self, Address, ClientConnect, ClientHello, PROTOCOL_VERSION, Secret, ServerAuthResponse,
+    self, Address, ClientConnect, ClientHello, PROTOCOL_VERSION, Refusal, Secret,
+    ServerAuthResponse,
 };
-use ombrac_macros::{error, warn};
-use ombrac_transport::{Connection, Initiator};
+use ombrac_macros::{debug, error, warn};
+use ombrac_transport::{Connection, Initiator, Stream};
+
+use early::{Early, RequestState};
 
 pub use stream::TunnelStream;
 
@@ -124,11 +130,12 @@ where
     transport: T,
     connection: ArcSwap<C>,
     connection_id: AtomicU64,
-    /// Held during an attempt to reconnect.
-    reconnect_lock: Mutex<()>,
-    backoff: std::sync::Mutex<Backoff>,
-    /// Wakes those who wait for the next attempt after the backoff was reset.
-    backoff_reset: Notify,
+    /// Held during an attempt to reconnect, until the server has accepted the secret.
+    reconnect_lock: Arc<Mutex<()>>,
+    backoff: Arc<std::sync::Mutex<Backoff>>,
+    /// Wakes those who wait to reconnect, after there is a new connection or the
+    /// backoff was reset.
+    changed: Notify,
     secret: Secret,
     options: Bytes,
     metrics: Metrics,
@@ -144,7 +151,13 @@ where
     /// This involves performing authentication with the server.
     pub async fn new(transport: T, secret: Secret, options: Option<Bytes>) -> io::Result<Self> {
         let options = options.unwrap_or_default();
-        let connection = match authenticate(&transport, secret, options.clone()).await {
+        let deadline = Instant::now() + AUTH_TIMEOUT;
+        let authenticated = before(deadline, async {
+            let (connection, answer) = say_hello(&transport, secret, options.clone()).await?;
+            answer.accepted().await?;
+            Ok(connection)
+        });
+        let connection = match authenticated.await {
             Ok(conn) => conn,
             Err(err) => {
                 error!(
@@ -160,9 +173,9 @@ where
             transport,
             connection: ArcSwap::new(Arc::new(connection)),
             connection_id: AtomicU64::new(0),
-            reconnect_lock: Mutex::new(()),
+            reconnect_lock: Default::default(),
             backoff: Default::default(),
-            backoff_reset: Notify::new(),
+            changed: Notify::new(),
             secret,
             options,
             metrics: Metrics::new(),
@@ -184,13 +197,14 @@ where
         &self,
         dest_addr: Address,
     ) -> io::Result<TunnelStream<C::Stream>> {
-        let mut stream = self.open_early(dest_addr.clone()).await?;
+        let request = connect_request(dest_addr)?;
+        let mut stream = self.send_request(&request).await?;
         match stream.connected().await {
             Ok(()) => Ok(stream),
             // The connection was lost, maybe long before. That shows only now if the
             // server was restarted. It has got nothing but the request, so ask again.
             Err(e) if e.kind() == io::ErrorKind::NotConnected => {
-                let mut stream = self.open_early(dest_addr).await?;
+                let mut stream = self.send_request(&request).await?;
                 stream.connected().await?;
                 Ok(stream)
             }
@@ -203,18 +217,42 @@ where
     ///
     /// Data can be written right away. If the server can't reach the
     /// destination, reading from the stream fails with the reason.
-    pub async fn open_early(&self, dest_addr: Address) -> io::Result<TunnelStream<C::Stream>> {
-        let request = ClientMessage::Connect(ClientConnect { address: dest_addr });
-        let request = &encode_message(&request)?;
+    pub async fn open_early(
+        self: &Arc<Self>,
+        dest_addr: Address,
+    ) -> io::Result<TunnelStream<C::Stream>> {
+        let request = connect_request(dest_addr)?;
+        let (stream, connection) = self.open_stream(&request, &[]).await?;
+        let early = Early::new(EarlyRequest {
+            client: self.clone(),
+            connection,
+            request,
+        });
+        Ok(TunnelStream::new(stream, early, self.metrics()))
+    }
 
-        let stream = self
-            .with_retry(|conn| async move {
-                let mut stream = conn.open_bidirectional().await?;
-                stream.write_all(request).await?;
-                Ok(stream)
-            })
-            .await?;
-        Ok(TunnelStream::new(stream, self.metrics()))
+    /// Sends a request, for somebody who waits for the answer and asks again.
+    async fn send_request(&self, request: &Bytes) -> io::Result<TunnelStream<C::Stream>> {
+        let (stream, _) = self.open_stream(request, &[]).await?;
+        Ok(TunnelStream::new(stream, Early::Done, self.metrics()))
+    }
+
+    /// Opens a stream that starts with a request and some data.
+    async fn open_stream(
+        &self,
+        request: &Bytes,
+        data: &[Bytes],
+    ) -> io::Result<(C::Stream, Arc<C>)> {
+        self.with_retry(|conn| async move {
+            let conn = Guard::into_inner(conn);
+            let mut stream = conn.open_bidirectional().await?;
+            stream.write_all(request).await?;
+            for piece in data {
+                stream.write_all(piece).await?;
+            }
+            Ok((stream, conn))
+        })
+        .await
     }
 
     /// Gets a reference to the current connection.
@@ -228,13 +266,9 @@ where
     /// not wait for the backoff of the old one.
     pub async fn rebind(&self) -> io::Result<()> {
         self.transport.rebind().await?;
-        self.backoff().reset();
-        self.backoff_reset.notify_waiters();
+        lock(&self.backoff).reset();
+        self.changed.notify_waiters();
         Ok(())
-    }
-
-    fn backoff(&self) -> MutexGuard<'_, Backoff> {
-        self.backoff.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Closes the connection and waits until the server has been told, which
@@ -290,119 +324,169 @@ where
     ///
     /// Returns why the first attempt that ends after this was called has failed.
     async fn reconnect(&self, old_conn_id: u64) -> io::Result<()> {
-        let failures = self.backoff().failures;
+        let failures = lock(&self.backoff).failures;
 
         loop {
-            // Before the backoff is read, so that no reset is missed.
-            let reset = self.backoff_reset.notified();
-            let next_attempt = {
-                let _attempt = self.reconnect_lock.lock().await;
+            // Before anything is looked at, so that no change is missed.
+            let changed = self.changed.notified();
 
-                // Check if another task has already reconnected by comparing monotonic IDs
-                if self.connection_id.load(Ordering::Acquire) != old_conn_id {
-                    return Ok(());
-                }
+            // Check if another task has already reconnected by comparing monotonic IDs
+            if self.connection_id.load(Ordering::Acquire) != old_conn_id {
+                return Ok(());
+            }
+            let wait = async {
+                let attempt = self.reconnect_lock.clone().lock_owned().await;
                 let next_attempt = {
-                    let backoff = self.backoff();
+                    let backoff = lock(&self.backoff);
                     if backoff.failures != failures {
                         return Err(backoff.last_error());
                     }
                     backoff.next_attempt
                 };
-                match next_attempt {
-                    Some(at) if at > Instant::now() => at,
-                    _ => return self.try_reconnect().await,
+                if let Some(at) = next_attempt
+                    && at > Instant::now()
+                {
+                    drop(attempt);
+                    tokio::time::sleep_until(at).await;
+                    return Ok(None);
                 }
+                Ok(Some(attempt))
             };
-
-            tokio::select! {
-                _ = tokio::time::sleep_until(next_attempt) => {}
-                _ = reset => {}
+            let attempt = tokio::select! {
+                attempt = wait => attempt?,
+                _ = changed => None,
+            };
+            // The connection may have been replaced while this waited for the lock.
+            if let Some(attempt) = attempt
+                && self.connection_id.load(Ordering::Acquire) == old_conn_id
+            {
+                return self.try_reconnect(attempt).await;
             }
         }
     }
 
-    /// Makes one attempt to reconnect. The caller holds `reconnect_lock`.
-    async fn try_reconnect(&self) -> io::Result<()> {
+    /// Makes one attempt to reconnect, which lasts as long as `attempt` is held.
+    ///
+    /// Requests may use the new connection right away. Waiting for the server to
+    /// accept the secret would cost them a round trip, and it does not look at
+    /// their streams before that. If TLS does not say who has answered, they have
+    /// to wait until the server has proven that it knows the secret too.
+    async fn try_reconnect(&self, attempt: OwnedMutexGuard<()>) -> io::Result<()> {
         let started = Instant::now();
+        let deadline = started + AUTH_TIMEOUT;
         self.metrics
             .counters()
             .reconnect_attempts
             .fetch_add(1, Ordering::Relaxed);
 
-        let result = match self.transport.rebind().await {
-            Ok(()) => authenticate(&self.transport, self.secret, self.options.clone()).await,
-            Err(e) => Err(e),
-        };
-        match result {
-            Ok(new_connection) => {
-                self.backoff().reset();
-                self.connection.store(Arc::new(new_connection));
-                self.connection_id.fetch_add(1, Ordering::Release);
-                self.metrics
-                    .counters()
-                    .reconnect_succeeded
-                    .fetch_add(1, Ordering::Relaxed);
-                Ok(())
+        let connected = before(deadline, async {
+            self.transport.rebind().await?;
+            let (connection, answer) =
+                say_hello(&self.transport, self.secret, self.options.clone()).await?;
+            if self.transport.verifies_server() {
+                return Ok((connection, Some(answer)));
             }
+            answer.accepted().await?;
+            Ok((connection, None))
+        });
+        let (connection, answer) = match connected.await {
+            Ok(connected) => connected,
             Err(e) => {
-                self.backoff().failed(started, &e);
+                lock(&self.backoff).failed(started, &e);
                 error!(error = %e, error_kind = ?e.kind(), "reconnection failed");
-                Err(e)
+                return Err(e);
             }
-        }
+        };
+
+        let connection = Arc::new(connection);
+        self.connection.store(connection.clone());
+        self.connection_id.fetch_add(1, Ordering::Release);
+        self.changed.notify_waiters();
+
+        let backoff = self.backoff.clone();
+        let metrics = self.metrics();
+        tokio::spawn(async move {
+            let _attempt = attempt;
+            let accepted = match answer {
+                Some(answer) => before(deadline, answer.accepted()).await,
+                None => Ok(()),
+            };
+            match accepted {
+                Ok(()) => {
+                    lock(&backoff).reset();
+                    metrics
+                        .counters()
+                        .reconnect_succeeded
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                // The server is there, so the next attempt does not have to wait.
+                Err(_) if connection.early_data_rejected() => {
+                    debug!("the server did not accept early requests");
+                }
+                Err(e) => {
+                    lock(&backoff).failed(started, &e);
+                    error!(error = %e, error_kind = ?e.kind(), "reconnection failed");
+                    // Nobody should wait for answers on it any longer.
+                    connection.close(0, b"");
+                }
+            }
+        });
+        Ok(())
     }
 }
 
-/// Performs the initial authentication with the server.
-async fn authenticate<T, C>(transport: &T, secret: Secret, options: Bytes) -> io::Result<C>
+fn connect_request(address: Address) -> io::Result<Bytes> {
+    encode_message(&ClientMessage::Connect(ClientConnect { address }))
+}
+
+/// A request that may have been sent with 0-RTT.
+struct EarlyRequest<T, C>
 where
     T: Initiator<Connection = C>,
     C: Connection,
 {
-    let handshake = async |connection: &C| {
-        let mut stream = connection.open_bidirectional().await?;
+    client: Arc<ClientConnection<T, C>>,
+    connection: Arc<C>,
+    request: Bytes,
+}
 
-        let hello_message = ClientMessage::Hello(ClientHello {
-            version: PROTOCOL_VERSION,
-            secret,
-            options,
-        });
+impl<T, C> early::Request<C::Stream> for EarlyRequest<T, C>
+where
+    T: Initiator<Connection = C>,
+    C: Connection,
+{
+    fn state(&self) -> RequestState {
+        // In this order, as the server may answer in between.
+        if self.connection.is_early() {
+            RequestState::Undecided
+        } else if self.connection.early_data_rejected() {
+            RequestState::Rejected
+        } else {
+            RequestState::Decided
+        }
+    }
 
-        let encoded_bytes = protocol::encode(&hello_message)?;
-        let mut framed = Framed::new(&mut stream, length_codec());
-
-        framed.send(encoded_bytes).await?;
-
-        match framed.next().await {
-            Some(Ok(payload)) => {
-                let response: ServerAuthResponse = protocol::decode(&payload)?;
-                match response {
-                    ServerAuthResponse::Ok => stream.shutdown().await,
-                    ServerAuthResponse::Err => Err(io::Error::other("authentication failed")),
-                }
+    fn send_again(&self, data: early::Data) -> BoxFuture<'static, io::Result<C::Stream>> {
+        let client = self.client.clone();
+        let request = self.request.clone();
+        async move {
+            let (mut stream, _) = client.open_stream(&request, &data.pieces).await?;
+            if data.is_complete {
+                stream.shutdown().await?;
             }
-            Some(Err(e)) => Err(e),
-            None => Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(stream)
         }
-    };
-    let do_auth = async {
-        let connection = transport.connect().await?;
-        match handshake(&connection).await {
-            Ok(()) => Ok(connection),
-            // The server does not say what it did not like.
-            Err(e) if is_connection_error(&e) => Err(io::Error::new(
-                e.kind(),
-                format!(
-                    "the server closed the connection during authentication, \
-                     check that the secret and the versions match ({e})"
-                ),
-            )),
-            Err(e) => Err(e),
-        }
-    };
+        .boxed()
+    }
+}
 
-    match tokio::time::timeout(AUTH_TIMEOUT, do_auth).await {
+fn lock(backoff: &std::sync::Mutex<Backoff>) -> MutexGuard<'_, Backoff> {
+    backoff.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs a part of the authentication, which has to be done by the deadline.
+async fn before<R>(deadline: Instant, step: impl Future<Output = io::Result<R>>) -> io::Result<R> {
+    match tokio::time::timeout_at(deadline, step).await {
         Ok(result) => result,
         Err(_) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -412,6 +496,96 @@ where
             ),
         )),
     }
+}
+
+/// Connects to the server and proves to it that this client knows the secret, on
+/// the first stream of the connection. The server answers on the same stream.
+async fn say_hello<T, C>(
+    transport: &T,
+    secret: Secret,
+    options: Bytes,
+) -> io::Result<(C, PendingAnswer<C::Stream>)>
+where
+    T: Initiator<Connection = C>,
+    C: Connection,
+{
+    let connection = transport.connect().await?;
+    let binding = connection.binding()?;
+    let hello = ClientMessage::Hello(ClientHello {
+        version: PROTOCOL_VERSION,
+        proof: auth::client_proof(&secret, &binding),
+        options,
+    });
+    let hello = encode_message(&hello)?;
+
+    let sent = async {
+        let mut stream = connection.open_bidirectional().await?;
+        stream.write_all(&hello).await?;
+        Ok(stream)
+    };
+    let stream = sent.await.map_err(explain_refusal)?;
+    let answer = PendingAnswer {
+        stream,
+        secret,
+        binding,
+    };
+    Ok((connection, answer))
+}
+
+/// What the server is going to answer to the hello.
+struct PendingAnswer<S> {
+    stream: S,
+    secret: Secret,
+    binding: Binding,
+}
+
+impl<S: Stream> PendingAnswer<S> {
+    /// Waits until the server has accepted this client, and has proven that it
+    /// knows the secret as well.
+    async fn accepted(mut self) -> io::Result<()> {
+        let answer = Framed::new(&mut self.stream, length_codec())
+            .next()
+            .await
+            .unwrap_or_else(|| Err(io::ErrorKind::UnexpectedEof.into()))
+            .map_err(explain_refusal)?;
+        match protocol::decode(&answer)? {
+            ServerAuthResponse::Ok { proof } => {
+                let expected = auth::server_proof(&self.secret, &self.binding);
+                if !auth::matches(&proof, &expected) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "this is not the server: it does not know the secret, \
+                         somebody may be intercepting the connection",
+                    ));
+                }
+                self.stream.shutdown().await.map_err(explain_refusal)
+            }
+            ServerAuthResponse::Err(refusal) => {
+                let kind = match refusal {
+                    Refusal::Version(_) => io::ErrorKind::Unsupported,
+                    Refusal::TooManyConnections | Refusal::Other => {
+                        io::ErrorKind::ConnectionRefused
+                    }
+                };
+                Err(io::Error::new(kind, refusal.to_string()))
+            }
+        }
+    }
+}
+
+/// A server that does not know the secret of a client closes the connection, and
+/// does not say why. One of version 1 does the same for this version.
+fn explain_refusal(e: io::Error) -> io::Error {
+    if !is_connection_error(&e) {
+        return e;
+    }
+    io::Error::new(
+        e.kind(),
+        format!(
+            "the server closed the connection during authentication, \
+             check that both sides have the same secret and version ({e})"
+        ),
+    )
 }
 
 // --- Error Handling ---

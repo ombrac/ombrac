@@ -80,7 +80,7 @@ impl TransportConfig {
 
     /// Get zero_rtt with default
     pub fn zero_rtt(&self) -> bool {
-        self.zero_rtt.unwrap_or(false)
+        self.zero_rtt.unwrap_or(true)
     }
 
     /// Get ALPN protocols with default
@@ -136,7 +136,7 @@ impl Default for TransportConfig {
             ca_cert: None,
             tls_cert: None,
             tls_key: None,
-            zero_rtt: Some(false),
+            zero_rtt: Some(true),
             alpn_protocols: Some(vec!["h3".into()]),
             congestion: Some(Congestion::Bbr),
             cwnd_init: None,
@@ -603,7 +603,7 @@ mod tests {
             send_window: None,
         };
         assert_eq!(cfg.tls_mode(), TlsMode::Tls);
-        assert!(!cfg.zero_rtt());
+        assert!(cfg.zero_rtt());
         assert_eq!(cfg.idle_timeout(), 30000);
         assert_eq!(cfg.keep_alive(), 8000);
         assert_eq!(cfg.max_streams(), 1000);

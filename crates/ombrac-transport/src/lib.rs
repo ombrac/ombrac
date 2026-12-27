@@ -20,7 +20,18 @@ pub trait Initiator: Send + Sync + 'static {
 
     fn local_addr(&self) -> Result<SocketAddr>;
     fn rebind(&self) -> impl Future<Output = Result<()>> + Send;
+    /// Connects to the server.
+    ///
+    /// The connection may be usable before the server has answered, see
+    /// [`Connection::early_data_rejected`].
     fn connect(&self) -> impl Future<Output = Result<Self::Connection>> + Send;
+
+    /// Whether [`connect`](Self::connect) fails if somebody else answers in place
+    /// of the server. If not, that has to be found out on the connection, before
+    /// it is trusted with anything.
+    fn verifies_server(&self) -> bool {
+        false
+    }
 
     /// Closes all connections and waits until the peer has been told.
     fn close(&self) -> impl Future<Output = ()> + Send {
@@ -76,6 +87,34 @@ pub trait Connection: Send + Sync + 'static {
     fn id(&self) -> usize;
     fn close(&self, error_code: u32, reason: &[u8]);
     fn remote_address(&self) -> Result<SocketAddr>;
+
+    /// A value that only the two ends of this connection know.
+    ///
+    /// It ties credentials to the connection: if they are relayed to another one,
+    /// they do not match its value.
+    fn binding(&self) -> Result<[u8; 32]>;
+
+    /// Lifts the limits for somebody who has just connected, and may be anybody.
+    ///
+    /// To be called by a server when the client has authenticated.
+    fn trust_peer(&self) {}
+
+    /// Whether the server may still not accept what is sent now.
+    ///
+    /// Once this is `false`, [`early_data_rejected`](Self::early_data_rejected)
+    /// says whether it has.
+    fn is_early(&self) -> bool {
+        false
+    }
+
+    /// Whether the connection was closed because the server did not accept what
+    /// was sent before it had answered.
+    ///
+    /// The server has seen nothing of it, and another attempt will not send
+    /// anything that early.
+    fn early_data_rejected(&self) -> bool {
+        false
+    }
 
     fn open_bidirectional(&self) -> impl Future<Output = Result<Self::Stream>> + Send;
     fn accept_bidirectional(&self) -> impl Future<Output = Result<Self::Stream>> + Send;

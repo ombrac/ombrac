@@ -13,6 +13,7 @@ readme = "../../README.md"
 default = []
 
 [dependencies]
+blake3 = { workspace = true }
 bytes = { workspace = true }
 tokio = { workspace = true, features = ["sync", "net", "macros", "rt-multi-thread"] }
 tokio-util = { workspace = true, features = ["codec", "io"] }

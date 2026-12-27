@@ -163,6 +163,17 @@ pub(super) struct PrevCrypto {
     pub(super) update_unacked: bool,
 }
 
+/// Derives a value from the keys for 0-RTT data that only depends on them
+///
+/// TLS has an exporter for this as well, which rustls does not offer. This encrypts zeros, with a
+/// packet number that is too large for any packet. The result says nothing about the keys, and
+/// others lead to another result.
+pub(super) fn zero_rtt_binding(key: &dyn PacketKey) -> [u8; 32] {
+    let mut buf = vec![0; 32 + key.tag_len()];
+    key.encrypt(u64::MAX, &mut buf, 0);
+    *buf.first_chunk().expect("at least 32 bytes")
+}
+
 pub(super) struct ZeroRttCrypto {
     pub(super) header: Box<dyn HeaderKey>,
     pub(super) packet: Box<dyn PacketKey>,

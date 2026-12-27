@@ -12,7 +12,6 @@ readme = "../../README.md"
 
 [dependencies]
 ombrac = { workspace = true }
-ombrac-netstack = { workspace = true }
 ombrac-transport = { workspace = true, features = ["quic", "datagram"] }
 ombrac-client = { workspace = true, features = ["datagram"] }
 ombrac-server = { workspace = true, features = ["datagram"] }
@@ -22,7 +21,6 @@ tokio-util = { workspace = true, features = ["codec"] }
 bytes = { workspace = true, features = ["std"] }
 futures = { workspace = true, features = ["std"] }
 rcgen = { workspace = true, features = ["pem", "crypto", "aws_lc_rs"] }
-etherparse = { workspace = true, features = ["std"] }
 rand = { workspace = true, features = ["thread_rng", "std_rng"] }
 clap = { workspace = true, features = ["std", "derive", "help", "usage", "error-context"] }
 serde_json = { workspace = true }
@@ -40,10 +38,6 @@ harness = false
 
 [[bench]]
 name = "concurrency"
-harness = false
-
-[[bench]]
-name = "netstack"
 harness = false
 
 [[bench]]
