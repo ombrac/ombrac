@@ -5,7 +5,7 @@ use clap::Parser;
 
 #[cfg(feature = "tracing")]
 use crate::config::LoggingConfig;
-use crate::config::TransportConfig;
+use crate::config::{ConnectionConfig, TransportConfig};
 
 /// Command-line arguments for the ombrac server
 #[derive(Parser, Debug)]
@@ -45,6 +45,9 @@ pub struct CliConfig {
 
     #[command(flatten)]
     pub transport: TransportConfig,
+
+    #[command(flatten)]
+    pub connection: ConnectionConfig,
 
     #[cfg(feature = "tracing")]
     #[command(flatten)]

@@ -14,7 +14,7 @@ mod tests {
         TransportConfig as ClientTransportConfig,
     };
     use ombrac_server::{
-        OmbracServer, ServiceConfig as ServerServiceConfig,
+        ConnectionConfig, OmbracServer, ServiceConfig as ServerServiceConfig,
         TransportConfig as ServerTransportConfig, config::TlsMode as ServerTlsMode,
     };
 
@@ -40,7 +40,10 @@ mod tests {
                 tls_mode: Some(ServerTlsMode::Insecure),
                 ..Default::default()
             },
-            connection: Default::default(),
+            connection: ConnectionConfig {
+                allow_loopback: Some(true),
+                ..Default::default()
+            },
             logging: Default::default(),
         });
 
@@ -74,7 +77,10 @@ mod tests {
                 workers: Some(4),
                 ..Default::default()
             },
-            connection: Default::default(),
+            connection: ConnectionConfig {
+                allow_loopback: Some(true),
+                ..Default::default()
+            },
             logging: Default::default(),
         });
 
@@ -118,7 +124,10 @@ mod tests {
                 tls_mode: Some(ServerTlsMode::Insecure),
                 ..Default::default()
             },
-            connection: Default::default(),
+            connection: ConnectionConfig {
+                allow_loopback: Some(true),
+                ..Default::default()
+            },
             logging: Default::default(),
         });
 
@@ -282,7 +291,10 @@ mod tests {
                 tls_mode: Some(ServerTlsMode::Insecure),
                 ..Default::default()
             },
-            connection: Default::default(),
+            connection: ConnectionConfig {
+                allow_loopback: Some(true),
+                ..Default::default()
+            },
             logging: Default::default(),
         });
 

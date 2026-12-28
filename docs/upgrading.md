@@ -6,6 +6,12 @@ If you installed the archive, repeat the [installation](./getting-started.md#1-i
 
 While Ombrac is below 1.0, a new minor version can change the behaviour. The changes that you may notice are listed here.
 
+## v0.10.0
+
+These are the changes since v0.9.0.
+
+**Clients can't reach the loopback addresses of the server any more.** Before, everybody who knew the secret could connect to services that only listen on `127.0.0.1` or `::1` of the server. If you use `127.0.0.1` of the server through the tunnel, for example for SSH, a database or a DNS server, set `connection.allow_loopback` to `true` or start the server with `--allow-loopback true`. Otherwise the server refuses such connections, drops such UDP packets, and writes the reason to its log. See [Access to the server itself](./configuration.md#access-to-the-server-itself).
+
 ## v0.9.0
 
 These are the changes since v0.8.0.

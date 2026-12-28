@@ -17,6 +17,7 @@ use ombrac_macros::{debug, info};
 use ombrac_transport::Connection;
 use ombrac_transport::io::{RelayStats, is_clean_stream_close, relay};
 
+use crate::connection::filter::AddressFilter;
 use crate::connection::{dns, spawn_in_current_span};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -29,6 +30,7 @@ pub(crate) struct StreamTunnel<C: Connection> {
     shutdown: CancellationToken,
     semaphore: Arc<Semaphore>,
     metrics: Metrics,
+    filter: AddressFilter,
 }
 
 impl<C: Connection> StreamTunnel<C> {
@@ -37,12 +39,14 @@ impl<C: Connection> StreamTunnel<C> {
         shutdown: CancellationToken,
         metrics: Metrics,
         max_concurrent_streams: usize,
+        filter: AddressFilter,
     ) -> Self {
         Self {
             connection,
             shutdown,
             semaphore: Arc::new(Semaphore::new(max_concurrent_streams)),
             metrics,
+            filter,
         }
     }
 
@@ -56,6 +60,7 @@ impl<C: Connection> StreamTunnel<C> {
                     let semaphore = Arc::clone(&self.semaphore);
                     let shutdown = self.shutdown.child_token();
                     let metrics = self.metrics.clone();
+                    let filter = self.filter;
 
                     spawn_in_current_span(async move {
                         // Acquire semaphore permit to limit concurrent connections
@@ -73,7 +78,7 @@ impl<C: Connection> StreamTunnel<C> {
                             .fetch_add(1, Ordering::Relaxed);
 
                         let mut guard = StreamGuard::default();
-                        let result = Self::handle_connect(stream, &mut guard, shutdown).await;
+                        let result = Self::handle_connect(stream, &mut guard, shutdown, filter).await;
 
                         if let Err(e) = result {
                             metrics
@@ -104,13 +109,14 @@ impl<C: Connection> StreamTunnel<C> {
         mut stream: C::Stream,
         guard: &mut StreamGuard,
         shutdown: CancellationToken,
+        filter: AddressFilter,
     ) -> io::Result<()> {
         // Step 1: Read the connection request from the client (with timeout)
         let destination = Self::read_connect_message(&mut stream).await?;
         guard.destination = Some(destination.clone());
 
         // Step 2: Attempt to connect to the destination (with timeout)
-        let connect_result = Self::connect_to_destination(&destination).await;
+        let connect_result = Self::connect_to_destination(&destination, filter).await;
 
         // Step 3: Send connection response to client
         // This must happen before we proceed, so the client knows the connection status
@@ -166,8 +172,12 @@ impl<C: Connection> StreamTunnel<C> {
     ///
     /// # Errors
     ///
-    /// Returns an error if DNS resolution fails or the connection times out.
-    async fn connect_to_destination(destination: &protocol::Address) -> io::Result<TcpStream> {
+    /// Returns an error if DNS resolution fails, the connection times out, or
+    /// clients may not reach the destination.
+    async fn connect_to_destination(
+        destination: &protocol::Address,
+        filter: AddressFilter,
+    ) -> io::Result<TcpStream> {
         let addrs = match destination {
             protocol::Address::SocketV4(addr) => vec![SocketAddr::V4(*addr)],
             protocol::Address::SocketV6(addr) => vec![SocketAddr::V6(*addr)],
@@ -176,6 +186,7 @@ impl<C: Connection> StreamTunnel<C> {
                 dns::resolve_all(domain, *port).await?
             }
         };
+        let addrs = filter.apply(addrs)?;
 
         let stream = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, connect_any(&addrs))
             .await

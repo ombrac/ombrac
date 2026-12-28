@@ -11,11 +11,11 @@ use tokio::runtime::Runtime;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 
+use crate::local_acceptor;
 use ombrac::auth;
 use ombrac::protocol::{self, Address, Secret, ServerAuthResponse};
 use ombrac_client::client::Client;
 use ombrac_client::connection::ClientConnection;
-use ombrac_server::connection::ConnectionAcceptor;
 use ombrac_transport::quic::client::{Client as QuicClient, Config as QuicClientCfg, Resolver};
 use ombrac_transport::quic::server::{Config as QuicServerCfg, Server as QuicServer};
 use ombrac_transport::{Acceptor, Connection, Initiator};
@@ -275,7 +275,7 @@ pub(crate) fn start_server(socket: &UdpSocket, pki: &PkiPaths, secret: Secret) -
     runtime.spawn(async move {
         let server = QuicServer::new(socket, config).await.unwrap();
         let (_shutdown, shutdown_rx) = broadcast::channel(1);
-        let acceptor = ConnectionAcceptor::new(server, secret);
+        let acceptor = local_acceptor(server, secret);
         acceptor.accept_loop(shutdown_rx).await
     });
     runtime

@@ -38,6 +38,12 @@ Options:
 | `--send-window <BYTES>` | Max unacknowledged bytes buffered for sending | `67108864` |
 | `--workers <NUM>` | Threads that serve clients; more than one needs Linux | *(number of CPUs)* |
 
+### Connection
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `--allow-loopback <BOOL>` | Let clients reach services on `127.0.0.1` and `::1` of the server | `false` |
+
 ### Logging
 
 | Flag | Description | Default |

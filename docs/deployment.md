@@ -197,7 +197,7 @@ Keep `ca.key` away from the server. A single certificate can't be revoked. To lo
 
 ## Security
 
-- **Clients reach whatever the server can reach.** That includes services that only listen on `127.0.0.1` of the server, and its private network. Give the secret only to people who may use those, or run the server where there is nothing else to reach. In a container with its own network, as above, `127.0.0.1` is the container.
+- **Clients reach whatever the server can reach**, except its [loopback addresses](./configuration.md#access-to-the-server-itself). That includes its private network, and services of the server that listen on all addresses: a firewall that only blocks connections from outside does not stop those that come through the tunnel. Give the secret only to people who may use all that, let services listen on `127.0.0.1` only, or run the server where there is nothing else to reach.
 - **The proxies of the client have no password.** Everybody who can connect to `endpoint.socks` or `endpoint.http` can use the tunnel, so bind them to `127.0.0.1`.
 - **Do not pass the secret with `--secret` on a shared machine.** Other users can see the arguments of a program. Use a configuration file that only you can read.
 - **`insecure` is for tests.** Only the secret protects the connection then, and somebody between the two can try to guess it. See [Secret](./configuration.md#secret).

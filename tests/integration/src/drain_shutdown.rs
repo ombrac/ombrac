@@ -16,8 +16,8 @@ use ombrac_client::{
     OmbracClient, ServiceConfig as ClientServiceConfig, TransportConfig as ClientTransportConfig,
 };
 use ombrac_server::{
-    OmbracServer, ServiceConfig as ServerServiceConfig, TransportConfig as ServerTransportConfig,
-    config::TlsMode as ServerTlsMode,
+    ConnectionConfig, OmbracServer, ServiceConfig as ServerServiceConfig,
+    TransportConfig as ServerTransportConfig, config::TlsMode as ServerTlsMode,
 };
 
 fn random_secret() -> String {
@@ -66,7 +66,10 @@ async fn build_server_and_client() -> (OmbracServer, OmbracClient, String) {
             tls_mode: Some(ServerTlsMode::Insecure),
             ..Default::default()
         },
-        connection: Default::default(),
+        connection: ConnectionConfig {
+            allow_loopback: Some(true),
+            ..Default::default()
+        },
         logging: Default::default(),
     });
     let server = OmbracServer::build(server_config).await.unwrap();

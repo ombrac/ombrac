@@ -37,15 +37,6 @@ pub(crate) async fn get_dns_resolver() -> io::Result<&'static TokioResolver> {
         .await
 }
 
-/// Resolves a domain name to the socket address that should be tried first.
-///
-/// See [`resolve_all`] for the order and the errors.
-#[cfg(any(feature = "datagram", test))]
-pub(crate) async fn resolve_domain(domain: &[u8], port: u16) -> io::Result<SocketAddr> {
-    // Never empty when it succeeds.
-    Ok(resolve_all(domain, port).await?[0])
-}
-
 /// Resolves a domain name to all its socket addresses, at least one.
 ///
 /// IPv6 and IPv4 addresses alternate, starting with IPv6 (RFC 8305). Addresses
@@ -178,26 +169,26 @@ fn has_route(addr: &SocketAddr) -> bool {
 mod tests {
     use super::*;
 
-    // ── Group I: resolve_domain() ────────────────────────────────────────────
+    // ── Group I: resolve_all() ───────────────────────────────────────────────
 
     #[tokio::test]
-    async fn test_resolve_domain_valid_localhost() {
-        let result = resolve_domain(b"localhost", 80).await;
-        let addr = result.expect("localhost should resolve");
-        assert_eq!(addr.port(), 80);
+    async fn test_resolve_all_valid_localhost() {
+        let result = resolve_all(b"localhost", 80).await;
+        let addrs = result.expect("localhost should resolve");
+        assert!(!addrs.is_empty());
+        assert!(addrs.iter().all(|addr| addr.port() == 80));
     }
 
     #[tokio::test]
-    async fn test_resolve_domain_ipv4_literal() {
-        let result = resolve_domain(b"127.0.0.1", 9000).await;
-        let addr = result.expect("IP literal should resolve");
-        assert_eq!(addr.port(), 9000);
-        assert_eq!(addr.ip().to_string(), "127.0.0.1");
+    async fn test_resolve_all_ipv4_literal() {
+        let result = resolve_all(b"127.0.0.1", 9000).await;
+        let addrs = result.expect("IP literal should resolve");
+        assert_eq!(addrs, ["127.0.0.1:9000".parse().unwrap()]);
     }
 
     #[tokio::test]
-    async fn test_resolve_domain_invalid_utf8() {
-        let err = resolve_domain(b"\xff\xfe", 80)
+    async fn test_resolve_all_invalid_utf8() {
+        let err = resolve_all(b"\xff\xfe", 80)
             .await
             .expect_err("invalid utf-8 should fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -205,15 +196,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_resolve_domain_empty_bytes() {
-        let result = resolve_domain(b"", 80).await;
+    async fn test_resolve_all_empty_bytes() {
+        let result = resolve_all(b"", 80).await;
         assert!(result.is_err(), "empty domain should fail");
     }
 
     #[tokio::test]
-    async fn test_resolve_domain_nonexistent() {
+    async fn test_resolve_all_nonexistent() {
         // .invalid TLD is guaranteed non-resolvable per RFC 2606
-        let err = resolve_domain(b"this-absolutely-does-not-exist.ombrac-test-invalid", 80)
+        let err = resolve_all(b"this-absolutely-does-not-exist.ombrac-test-invalid", 80)
             .await
             .expect_err("non-existent domain should fail");
         assert_eq!(err.kind(), io::ErrorKind::NotFound);

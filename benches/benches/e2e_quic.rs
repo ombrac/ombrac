@@ -18,6 +18,7 @@ use tokio::sync::broadcast;
 
 use ombrac::protocol::{Address, Secret};
 use ombrac_client::client::Client as OmbracClient;
+use ombrac_server::ConnectionConfig;
 use ombrac_server::connection::ConnectionAcceptor;
 use ombrac_transport::quic::Connection as QuicConnection;
 use ombrac_transport::quic::client::{Client as QuicClient, Config as QuicClientCfg};
@@ -55,7 +56,12 @@ async fn build_harness() -> Harness {
 
     let (shutdown_tx, shutdown_rx) = broadcast::channel::<()>(1);
     let server_handle = tokio::spawn(async move {
-        let acceptor = ConnectionAcceptor::new(quic_server, secret);
+        // The destinations are on loopback addresses.
+        let config = ConnectionConfig {
+            allow_loopback: Some(true),
+            ..Default::default()
+        };
+        let acceptor = ConnectionAcceptor::with_config(quic_server, secret, Arc::new(config));
         let _ = acceptor.accept_loop(shutdown_rx).await;
     });
 

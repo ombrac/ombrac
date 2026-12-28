@@ -13,10 +13,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::broadcast;
 
+use crate::local_acceptor;
 use ombrac::protocol::Secret;
 use ombrac_client::client::Client as TunnelClient;
 use ombrac_client::endpoint::socks::Server as SocksServer;
-use ombrac_server::connection::ConnectionAcceptor;
 use ombrac_transport::quic::Connection as QuicConnection;
 use ombrac_transport::quic::client::{Client as QuicClient, Config as QuicClientCfg};
 use ombrac_transport::quic::server::{Config as QuicServerCfg, Server as QuicServer};
@@ -55,7 +55,7 @@ async fn build_socks_proxy_with(fast_open: bool) -> (SocketAddr, broadcast::Send
 
     let (shutdown_tx, shutdown_rx) = broadcast::channel::<()>(1);
     tokio::spawn(async move {
-        let acceptor = ConnectionAcceptor::new(quic_server, secret);
+        let acceptor = local_acceptor(quic_server, secret);
         let _ = acceptor.accept_loop(shutdown_rx).await;
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
