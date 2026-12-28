@@ -140,7 +140,7 @@ RestartSec=5
 WantedBy=multi-user.target
 ```
 
-`Restart=always` matters here. A client that can't reach the server when it starts gives up after 10 seconds. Later on it reconnects by itself.
+A client that can't reach the server keeps trying. If the server turns it away, for example because of a wrong secret, it ends when it has just started, and systemd starts it again after 5 seconds.
 
 If the configuration has a `ca_cert`, give it an absolute path to a file that everybody can read.
 

@@ -50,6 +50,8 @@ cargo clippy --workspace --all-targets --all-features
 cargo clippy -p ombrac-client -p ombrac-server --no-default-features
 ```
 
+The workflow `Audit` looks for known vulnerabilities in the dependencies (`cargo deny check advisories`, with `deny.toml`), on every change of them and once a week.
+
 ### Benchmark
 
 ```bash
@@ -79,7 +81,7 @@ ombrac-macros     (log macros, which do nothing when the `tracing` feature is of
 
 ### `crates/ombrac`
 
-Protocol layer: proofs of the shared secret (`auth.rs`) and the wire format (`protocol.rs`) with `ClientHello`, `ClientConnect`, `ServerConnectResponse`, `UdpPacket`, and `Address`. Messages are serialized with `bincode` and framed with length-delimited codec (`codec.rs`). UDP fragmentation/reassembly lives in `reassembly.rs`. What the configurations of client and server have in common is in `config.rs`, and the logs of the binaries in `logging.rs`, both behind features.
+Protocol layer: proofs of the shared secret (`auth.rs`) and the wire format (`protocol.rs`) with `ClientHello`, `ClientConnect`, `ServerConnectResponse`, `UdpPacket`, and `Address`. Messages are serialized with `bincode` and framed with length-delimited codec (`codec.rs`). UDP fragmentation/reassembly lives in `reassembly.rs`. What the configurations of client and server have in common is in `config.rs`, the logs of the binaries in `logging.rs`, and their limit of open files in `limits.rs`, all behind features.
 
 ### `crates/ombrac-transport`
 
@@ -106,6 +108,7 @@ The QUIC implementation, derived from quinn and quinn-proto 0.11. `proto/` is th
 - `proto/connection/pacing.rs` — paces at the rate of the congestion controller
 - `proto/connection/send_buffer.rs`, `assembler.rs` — no linear searches, and little memory after losses
 - `proto/connection/streams/recv.rs` — receive windows grow while the path needs it
+- `proto/connection/streams/state.rs` — streams of the peer take memory when they are opened, not when they are allowed
 
 Changes here affect throughput easily. Compare before and after with `benches/tunnel/run.py`.
 
@@ -121,10 +124,10 @@ To keep this easy, don't change code without need, not even its style.
 ### `crates/ombrac-client`
 
 Client library and binary. Key modules:
-- `connection/` — `ClientConnection` handles authentication handshake (sends `ClientHello`, waits for `ServerAuthResponse` and checks the proof of the server), automatic reconnection with exponential backoff (1s–10s), and per-stream `ClientConnect` negotiation. `open_early()` returns before the server has answered, `open_bidirectional()` after. After a reconnect, requests are sent before the server has accepted the secret, unless the server was not verified by TLS
+- `connection/` — `ClientConnection` handles authentication handshake (sends `ClientHello`, waits for `ServerAuthResponse` and checks the proof of the server), automatic reconnection with exponential backoff (1s–10s), and per-stream `ClientConnect` negotiation. `open_early()` returns before the server has answered, `open_bidirectional()` after. After a reconnect, requests are sent before the server has accepted the secret, unless the server was not verified by TLS. `new_or_retry()` starts without the server if it can't be reached, and only fails if trying again would not help (`may_work_later`)
 - `client.rs` — `Client<T, C>` wraps `ClientConnection` and optionally a `UdpDispatcher` for datagram mode
 - `endpoint/` — SOCKS5 and HTTP/HTTPS proxy endpoints that feed into `Client`
-- `service.rs` — `OmbracClient` high-level API that wires config → QUIC transport → `Client` → endpoints
+- `service.rs` — `OmbracClient` high-level API that wires config → QUIC transport → `Client` → endpoints. The ports of the endpoints are opened before the client connects
 
 ### `crates/ombrac-server`
 

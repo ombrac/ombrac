@@ -23,7 +23,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }"#,
     )?;
 
-    // Returns once the server has accepted the secret.
+    // Returns once the server has accepted the secret, or after 10 seconds if it
+    // can't be reached. The client then keeps trying.
     let client = OmbracClient::build(Arc::new(config)).await?;
 
     tokio::signal::ctrl_c().await?;
@@ -33,7 +34,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The client runs on a thread of its own and works with any Tokio runtime. If an endpoint can't start, for example because its port is in use, `build` succeeds all the same, and the reason is only in the log.
+The client runs on a thread of its own and works with any Tokio runtime. `build` fails if the server turns the client away, or if no endpoint can open its port. If only one of two endpoints can't, `build` succeeds all the same, and the reason is only in the log.
 
 | Feature | |
 |---------|-|

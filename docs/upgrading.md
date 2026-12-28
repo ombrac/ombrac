@@ -6,6 +6,24 @@ If you installed the archive, repeat the [installation](./getting-started.md#1-i
 
 While Ombrac is below 1.0, a new minor version can change the behaviour. The changes that you may notice are listed here.
 
+## After v0.10.0
+
+These changes are on the main branch and not released yet.
+
+Clients and servers of v0.9.0 and newer work together, so you can update them one after the other. Configuration files stay valid.
+
+**Things that behave differently**
+
+- A client that can't reach its server when it starts keeps trying, as it does after a lost connection. Before, it ended after 10 seconds. It still ends if trying again would not help, for example because of a wrong secret or certificate.
+- A client ends if it can't open the port of any of its proxies. Before, it went on without being of any use. If one of two proxies works, it goes on as before.
+- `transport.max_streams` of the server is `4096` by default instead of `1000`. More than that many connections of one client at once have to wait, and the client now says so in its log.
+- Client and server raise their limit of open files as far as the system allows. A soft limit of 1024 or, on macOS, 256 no longer ends in `Too many open files`.
+- The server looks up the domains in UDP packets again after 5 minutes. Before, a domain that was always in use kept its first address. Packets that belong together still go to one address.
+
+**Less memory.** The server only takes memory for the streams that a client uses, not for all that it could open. The `musl` builds and the Docker images no longer use huge pages. Such a server takes 11 MB when it starts instead of 31 MB, and 20 MB instead of 57 MB with 40 idle clients.
+
+**For developers.** `Client::new_or_retry` starts without the server. There may be no connection and no address of the server yet, so `ClientConnection::connection` returns an `Option`, and `server_addr` in `quic::client::Config` is one. Errors of the transport keep their kind when they become an `io::Error`.
+
 ## v0.10.0
 
 These are the changes since v0.9.0.
