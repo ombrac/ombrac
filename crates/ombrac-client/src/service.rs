@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
@@ -78,9 +79,11 @@ impl OmbracClient {
     ///
     /// This method:
     /// 1. Creates a QUIC client from the transport configuration
-    /// 2. Establishes connection with authentication
-    /// 3. Spawns endpoint tasks if configured
-    /// 4. Returns an OmbracClient handle for lifecycle management
+    /// 2. Opens the ports of the endpoints
+    /// 3. Connects to the server. If it can't be reached, the client goes on
+    ///    without it and tries again in the background
+    /// 4. Spawns the endpoint tasks
+    /// 5. Returns an OmbracClient handle for lifecycle management
     ///
     /// # Arguments
     ///
@@ -88,8 +91,9 @@ impl OmbracClient {
     ///
     /// # Returns
     ///
-    /// A configured `OmbracClient` instance ready to use, or an error
-    /// if configuration is invalid or client setup fails.
+    /// A configured `OmbracClient` instance ready to use, or an error if the
+    /// configuration is invalid, no endpoint could open its port, or the server
+    /// and this client refuse each other, for example because of a wrong secret.
     pub async fn build(config: Arc<ServiceConfig>) -> Result<Self> {
         let (shutdown_tx, _) = broadcast::channel(1);
         let worker = Worker::spawn("ombrac-client")?;
@@ -105,19 +109,21 @@ impl OmbracClient {
         })
     }
 
-    /// Connects and starts the endpoints, on the runtime this is called from.
+    /// Opens the endpoints and connects, on the runtime this is called from.
     async fn start(
         config: Arc<ServiceConfig>,
         shutdown_tx: broadcast::Sender<()>,
     ) -> Result<(Arc<Client<QuicClient, QuicConnection>>, Vec<JoinHandle<()>>)> {
         // Build QUIC client from config
-        let transport = quic_client_from_config(&config).await?;
+        let transport = quic_client_from_config(&config)?;
 
         info!("binding udp socket to {}", transport.local_addr()?);
 
+        let endpoints = Endpoint::open_all(&config).await?;
+
         let secret = ombrac::auth::derive_secret(&config.secret);
         let client = Arc::new(
-            Client::new(
+            Client::new_or_retry(
                 transport,
                 secret,
                 config.auth_option.clone().map(Into::into),
@@ -126,44 +132,23 @@ impl OmbracClient {
             .map_err(Error::Io)?,
         );
 
-        // Start the endpoints that are configured
-        let endpoints: Vec<Option<JoinHandle<()>>> = Vec::from([
-            #[cfg(feature = "endpoint-http")]
-            config.endpoint.http.map(|bind_addr| {
-                Self::spawn_endpoint(
-                    "HTTP",
-                    Self::serve_http(
-                        bind_addr,
-                        config.clone(),
-                        client.clone(),
-                        shutdown_tx.subscribe(),
-                    ),
-                )
-            }),
-            #[cfg(feature = "endpoint-socks")]
-            config.endpoint.socks.map(|bind_addr| {
-                Self::spawn_endpoint(
-                    "SOCKS",
-                    Self::serve_socks(
-                        bind_addr,
-                        config.clone(),
-                        client.clone(),
-                        shutdown_tx.subscribe(),
-                    ),
-                )
-            }),
-        ]);
-        let handles: Vec<_> = endpoints.into_iter().flatten().collect();
-
-        if handles.is_empty() {
-            return Err(Error::Config(
-                "no endpoints were configured or enabled, the service has nothing to do."
-                    .to_string(),
-            ));
-        }
-
-        // Only the endpoints use this.
-        drop(shutdown_tx);
+        let handles = endpoints
+            .into_iter()
+            .map(|(endpoint, listener)| {
+                let served = endpoint.serve(
+                    listener,
+                    config.clone(),
+                    client.clone(),
+                    shutdown_tx.subscribe(),
+                );
+                tokio::spawn(async move {
+                    if let Err(e) = served.await {
+                        let name = endpoint.name();
+                        error!("the {name} endpoint shut down due to an error: {e}");
+                    }
+                })
+            })
+            .collect();
 
         Ok((client, handles))
     }
@@ -220,61 +205,100 @@ impl OmbracClient {
         let client = self.client;
         let _ = self.worker.run(async move { client.close().await }).await;
     }
+}
 
-    #[cfg(any(feature = "endpoint-socks", feature = "endpoint-http"))]
-    fn spawn_endpoint(
-        name: &'static str,
-        task: impl std::future::Future<Output = Result<()>> + Send + 'static,
-    ) -> JoinHandle<()> {
-        tokio::spawn(async move {
-            if let Err(e) = task.await {
-                error!("the {name} endpoint shut down due to an error: {e}");
-            }
-        })
-    }
-
+/// A proxy that applications on this computer connect to.
+#[derive(Debug, Clone, Copy)]
+enum Endpoint {
     #[cfg(feature = "endpoint-http")]
-    async fn serve_http(
-        bind_addr: SocketAddr,
-        config: Arc<ServiceConfig>,
-        client: Arc<Client<QuicClient, QuicConnection>>,
-        mut shutdown_rx: broadcast::Receiver<()>,
-    ) -> Result<()> {
-        use crate::endpoint::http::Server as HttpServer;
+    Http,
+    #[cfg(feature = "endpoint-socks")]
+    Socks,
+}
 
-        let socket = tokio::net::TcpListener::bind(bind_addr).await?;
-
-        info!("starting http/https endpoint, listening on {bind_addr}");
-
-        HttpServer::new(client)
-            .fast_open(config.endpoint.fast_open.unwrap_or(true))
-            .accept_loop(socket, async {
-                let _ = shutdown_rx.recv().await;
-            })
-            .await
-            .map_err(|e| Error::Endpoint(format!("http server failed to run: {}", e)))
+// Without endpoints, there is nothing that the arguments are needed for.
+#[cfg_attr(
+    not(any(feature = "endpoint-http", feature = "endpoint-socks")),
+    allow(unused_variables)
+)]
+impl Endpoint {
+    fn name(self) -> &'static str {
+        match self {
+            #[cfg(feature = "endpoint-http")]
+            Self::Http => "HTTP",
+            #[cfg(feature = "endpoint-socks")]
+            Self::Socks => "SOCKS",
+        }
     }
 
-    #[cfg(feature = "endpoint-socks")]
-    async fn serve_socks(
-        bind_addr: SocketAddr,
+    /// Opens the ports of all endpoints that are configured.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is none that could be used. One that can't open
+    /// its port does not keep the others from working.
+    async fn open_all(config: &ServiceConfig) -> Result<Vec<(Self, TcpListener)>> {
+        let configured: Vec<(Self, Option<SocketAddr>)> = vec![
+            #[cfg(feature = "endpoint-http")]
+            (Self::Http, config.endpoint.http),
+            #[cfg(feature = "endpoint-socks")]
+            (Self::Socks, config.endpoint.socks),
+        ];
+
+        let mut opened = Vec::new();
+        let mut failure = None;
+        for (endpoint, addr) in configured {
+            let Some(addr) = addr else { continue };
+            match TcpListener::bind(addr).await {
+                Ok(listener) => opened.push((endpoint, listener)),
+                Err(e) => {
+                    let name = endpoint.name();
+                    let message = format!("the {name} endpoint can't listen on {addr}: {e}");
+                    error!("{message}");
+                    failure = Some(Error::Endpoint(message));
+                }
+            }
+        }
+
+        if opened.is_empty() {
+            return Err(failure.unwrap_or_else(|| {
+                Error::Config(
+                    "no endpoints were configured or enabled, the service has nothing to do."
+                        .to_string(),
+                )
+            }));
+        }
+        Ok(opened)
+    }
+
+    /// Serves applications until the client is shut down.
+    async fn serve(
+        self,
+        listener: TcpListener,
         config: Arc<ServiceConfig>,
         client: Arc<Client<QuicClient, QuicConnection>>,
         mut shutdown_rx: broadcast::Receiver<()>,
     ) -> Result<()> {
-        use crate::endpoint::socks::Server as SocksServer;
+        let addr = listener.local_addr()?;
+        info!("starting {} endpoint, listening on {addr}", self.name());
 
-        let socket = tokio::net::TcpListener::bind(bind_addr).await?;
-
-        info!("starting socks endpoint, listening on {bind_addr}");
-
-        SocksServer::new(client)
-            .fast_open(config.endpoint.fast_open.unwrap_or(true))
-            .run(socket, async {
-                let _ = shutdown_rx.recv().await;
-            })
-            .await
-            .map_err(|e| Error::Endpoint(format!("socks server failed to run: {}", e)))
+        let shutdown = async move {
+            let _ = shutdown_rx.recv().await;
+        };
+        match self {
+            #[cfg(feature = "endpoint-http")]
+            Self::Http => crate::endpoint::http::Server::new(client)
+                .fast_open(config.endpoint.fast_open.unwrap_or(true))
+                .accept_loop(listener, shutdown)
+                .await
+                .map_err(|e| Error::Endpoint(format!("http server failed to run: {}", e))),
+            #[cfg(feature = "endpoint-socks")]
+            Self::Socks => crate::endpoint::socks::Server::new(client)
+                .fast_open(config.endpoint.fast_open.unwrap_or(true))
+                .run(listener, shutdown)
+                .await
+                .map_err(|e| Error::Endpoint(format!("socks server failed to run: {}", e))),
+        }
     }
 }
 
@@ -303,7 +327,7 @@ async fn lookup_server(server: &str, bind: Option<SocketAddr>) -> io::Result<Vec
     Ok(addrs)
 }
 
-/// Looks up the server again whenever the connection was lost.
+/// Looks up the server at first, and again whenever the connection was lost.
 fn server_resolver(config: &ServiceConfig) -> Resolver {
     let server = config.server.clone();
     let bind = config.transport.bind;
@@ -313,7 +337,7 @@ fn server_resolver(config: &ServiceConfig) -> Resolver {
     })
 }
 
-async fn quic_client_from_config(config: &ServiceConfig) -> io::Result<QuicClient> {
+fn quic_client_from_config(config: &ServiceConfig) -> io::Result<QuicClient> {
     let server = &config.server;
     let transport_cfg = &config.transport;
 
@@ -329,20 +353,12 @@ async fn quic_client_from_config(config: &ServiceConfig) -> io::Result<QuicClien
             .to_string(),
     };
 
-    let addrs = lookup_server(server, transport_cfg.bind).await?;
-    let server_addr = addrs.into_iter().next().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("failed to resolve server address: '{}'", server),
-        )
-    })?;
-
-    let mut quic_config = QuicConfig::new(server_addr, server_name);
+    let mut quic_config = match server.parse() {
+        Ok(server_addr) => QuicConfig::new(server_addr, server_name),
+        Err(_) => QuicConfig::with_resolver(server_resolver(config), server_name),
+    };
     if let Some(addr) = transport_cfg.bind {
         quic_config.bind_addr = addr;
-    }
-    if server.parse::<SocketAddr>().is_err() {
-        quic_config.resolver = Some(server_resolver(config));
     }
 
     quic_config.enable_zero_rtt = transport_cfg.zero_rtt.unwrap_or(true);

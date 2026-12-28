@@ -90,7 +90,7 @@ async fn early_requests_survive_the_check_of_the_address() {
     let client = connect(addr, &pki).await;
     // The session comes shortly after the handshake.
     tokio::time::sleep(Duration::from_millis(100)).await;
-    client.connection().close(0u32.into(), b"");
+    client.connection().unwrap().close(0u32.into(), b"");
 
     let _flood = flood(server_addr, &pki).await;
     network.moved.store(true, Ordering::Relaxed);

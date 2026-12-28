@@ -33,16 +33,84 @@ async fn start_server(port: u16, connection: &str) -> Result<OmbracServer, Strin
 }
 
 async fn start_client(port: u16, bind: SocketAddr) -> OmbracClient {
+    let endpoint = r#"{ "socks": "127.0.0.1:0" }"#;
+    let transport = format!(r#"{{ "tls_mode": "insecure", "bind": "{bind}" }}"#);
+    build_client(port, "k", endpoint, &transport).await.unwrap()
+}
+
+async fn build_client(
+    port: u16,
+    secret: &str,
+    endpoint: &str,
+    transport: &str,
+) -> Result<OmbracClient, String> {
     let config = ombrac_client::config::load_from_json(&format!(
         r#"{{
-            "secret": "k",
+            "secret": "{secret}",
             "server": "127.0.0.1:{port}",
-            "endpoint": {{ "socks": "127.0.0.1:0" }},
-            "transport": {{ "tls_mode": "insecure", "bind": "{bind}" }}
+            "endpoint": {endpoint},
+            "transport": {transport}
         }}"#
     ))
     .unwrap();
-    OmbracClient::build(Arc::new(config)).await.unwrap()
+    OmbracClient::build(Arc::new(config))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Notices after half a second that nobody answers.
+const IMPATIENT: &str = r#"{ "tls_mode": "insecure", "idle_timeout": 500 }"#;
+
+#[tokio::test]
+#[ntest::timeout(30000)]
+async fn client_starts_without_the_server() -> io::Result<()> {
+    let port = free_port().await;
+    let endpoint = r#"{ "socks": "127.0.0.1:0" }"#;
+    let client = build_client(port, "k", endpoint, IMPATIENT).await.unwrap();
+
+    let server = start_server(port, r#"{ "allow_loopback": true }"#)
+        .await
+        .unwrap();
+    // Nobody asks for it, so this happens in the background.
+    while client.metrics().snapshot().reconnect_succeeded == 0 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    client.shutdown().await;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ntest::timeout(30000)]
+async fn client_does_not_start_with_a_wrong_secret() -> io::Result<()> {
+    let port = free_port().await;
+    let server = start_server(port, "{}").await.unwrap();
+    let endpoint = r#"{ "socks": "127.0.0.1:0" }"#;
+    let client = build_client(port, "other", endpoint, IMPATIENT).await;
+    let error = client.map(drop).unwrap_err();
+    assert!(error.contains("same secret"), "{error}");
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+#[ntest::timeout(30000)]
+async fn client_needs_the_port_of_an_endpoint() -> io::Result<()> {
+    let port = free_port().await;
+    let other = TcpListener::bind("127.0.0.1:0").await?;
+    let taken = other.local_addr()?;
+
+    let endpoint = format!(r#"{{ "socks": "{taken}" }}"#);
+    let client = build_client(port, "k", &endpoint, IMPATIENT).await;
+    let error = client.map(drop).unwrap_err();
+    assert!(error.contains("SOCKS endpoint can't listen"), "{error}");
+
+    // With one that works, the client goes on.
+    let endpoint = format!(r#"{{ "socks": "{taken}", "http": "127.0.0.1:0" }}"#);
+    let client = build_client(port, "k", &endpoint, IMPATIENT).await.unwrap();
+    client.shutdown().await;
+    Ok(())
 }
 
 #[test]

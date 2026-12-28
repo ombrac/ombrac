@@ -48,7 +48,28 @@ where
     /// This involves performing a handshake and spawning a background task to
     /// handle incoming UDP datagrams.
     pub async fn new(transport: T, secret: Secret, options: Option<Bytes>) -> io::Result<Self> {
-        let connection = Arc::new(ClientConnection::new(transport, secret, options).await?);
+        let connection = ClientConnection::new(transport, secret, options).await?;
+        Ok(Self::with_connection(connection))
+    }
+
+    /// Like [`new`](Self::new), but if the server can't be reached, the client
+    /// starts all the same and keeps trying.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if trying again would not help, for example because the
+    /// secret is wrong.
+    pub async fn new_or_retry(
+        transport: T,
+        secret: Secret,
+        options: Option<Bytes>,
+    ) -> io::Result<Self> {
+        let connection = ClientConnection::new_or_retry(transport, secret, options).await?;
+        Ok(Self::with_connection(connection))
+    }
+
+    fn with_connection(connection: ClientConnection<T, C>) -> Self {
+        let connection = Arc::new(connection);
 
         #[cfg(feature = "datagram")]
         let session_id_counter = Arc::new(AtomicU64::new(1));
@@ -68,7 +89,7 @@ where
             })
         };
 
-        Ok(Self {
+        Self {
             connection,
             #[cfg(feature = "datagram")]
             _dispatcher_handle: dispatcher_handle,
@@ -78,7 +99,7 @@ where
             udp_dispatcher,
             #[cfg(feature = "datagram")]
             shutdown_token,
-        })
+        }
     }
 
     /// Establishes a new UDP session through the tunnel.
