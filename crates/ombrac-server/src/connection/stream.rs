@@ -10,8 +10,6 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
-#[cfg(feature = "tracing")]
-use tracing::Instrument;
 
 use ombrac::metrics::Metrics;
 use ombrac::{codec, protocol};
@@ -19,7 +17,7 @@ use ombrac_macros::{debug, info};
 use ombrac_transport::Connection;
 use ombrac_transport::io::{RelayStats, is_clean_stream_close, relay};
 
-use crate::connection::dns;
+use crate::connection::{dns, spawn_in_current_span};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -59,7 +57,7 @@ impl<C: Connection> StreamTunnel<C> {
                     let shutdown = self.shutdown.child_token();
                     let metrics = self.metrics.clone();
 
-                    let future = async move {
+                    spawn_in_current_span(async move {
                         // Acquire semaphore permit to limit concurrent connections
                         let _permit = match semaphore.acquire().await {
                             Ok(permit) => permit,
@@ -94,12 +92,7 @@ impl<C: Connection> StreamTunnel<C> {
                             .streams_closed
                             .fetch_add(1, Ordering::Relaxed);
                         // Permit is automatically released when dropped
-                    };
-
-                    #[cfg(not(feature = "tracing"))]
-                    tokio::spawn(future);
-                    #[cfg(feature = "tracing")]
-                    tokio::spawn(future.in_current_span());
+                    });
                 }
             }
         }
@@ -262,14 +255,8 @@ async fn connect_any(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
 }
 
 pub(crate) struct StreamGuard {
-    // All fields are read only by the Drop impl under the `tracing`
-    // feature. Suppress dead_code rather than #[cfg]-gating the fields so the
-    // default/construction path stays consistent across feature combinations.
-    #[cfg_attr(not(feature = "tracing"), allow(dead_code))]
     created_at: Instant,
-    #[cfg_attr(not(feature = "tracing"), allow(dead_code))]
     destination: Option<protocol::Address>,
-    #[cfg_attr(not(feature = "tracing"), allow(dead_code))]
     reason: Option<io::Error>,
     stats: RelayStats,
 }
@@ -287,42 +274,38 @@ impl Default for StreamGuard {
 
 impl Drop for StreamGuard {
     fn drop(&mut self) {
-        #[cfg(feature = "tracing")]
-        {
-            let (up, down) = (self.stats.from_tunnel, self.stats.to_tunnel);
+        let (up, down) = (self.stats.from_tunnel, self.stats.to_tunnel);
 
-            let reason = DisconnectReason(&self.reason);
-            let dest = self
-                .destination
-                .as_ref()
-                .map(|a| a.to_string())
-                .unwrap_or_else(|| "unknown".to_string());
-            let duration = self.created_at.elapsed().as_millis();
+        let reason = DisconnectReason(&self.reason);
+        let dest = self
+            .destination
+            .as_ref()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let duration = self.created_at.elapsed().as_millis();
 
-            // Clean peer closes are expected; log at debug to reduce noise.
-            // Real errors remain at info level for operational visibility.
-            if reason.is_clean_peer_close() {
-                debug!(
-                    dest = %dest,
-                    up,
-                    down,
-                    duration,
-                    reason = %reason,
-                );
-            } else {
-                info!(
-                    dest = %dest,
-                    up,
-                    down,
-                    duration,
-                    reason = %reason,
-                );
-            }
+        // Clean peer closes are expected; log at debug to reduce noise.
+        // Real errors remain at info level for operational visibility.
+        if reason.is_clean_peer_close() {
+            debug!(
+                dest = %dest,
+                up,
+                down,
+                duration,
+                reason = %reason,
+            );
+        } else {
+            info!(
+                dest = %dest,
+                up,
+                down,
+                duration,
+                reason = %reason,
+            );
         }
     }
 }
 
-#[cfg_attr(not(feature = "tracing"), allow(dead_code))]
 pub(crate) struct DisconnectReason<'a>(pub(crate) &'a Option<io::Error>);
 
 impl std::fmt::Display for DisconnectReason<'_> {

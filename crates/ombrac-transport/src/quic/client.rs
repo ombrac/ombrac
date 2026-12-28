@@ -267,8 +267,8 @@ impl Client {
             Some(resolver) if target.tried => {
                 let addrs = match tokio::time::timeout(LOOKUP_LIMIT, resolver.0()).await {
                     Ok(Ok(addrs)) => addrs,
-                    Ok(Err(_err)) => {
-                        warn!("failed to look up the server, using its last address: {_err}");
+                    Ok(Err(err)) => {
+                        warn!("failed to look up the server, using its last address: {err}");
                         Vec::new()
                     }
                     Err(_) => {

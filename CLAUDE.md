@@ -38,6 +38,18 @@ cargo test -p tests-integration tcp_edge_cases
 cargo test --release
 ```
 
+### Lint
+
+CI fails on warnings of the workspace. `CARGO_BUILD_WARNINGS=deny` does the same here.
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features
+
+# Some code is only there for logs, so also check without them
+cargo clippy -p ombrac-client -p ombrac-server --no-default-features
+```
+
 ### Benchmark
 
 ```bash
@@ -62,12 +74,12 @@ ombrac-quic       (QUIC with rustls, a fork of quinn in its own repository)
 
 ombrac            (protocol messages, codec, UDP reassembly — used by client and server)
 
-ombrac-macros     (tracing no-op shims when `tracing` feature is off)
+ombrac-macros     (log macros, which do nothing when the `tracing` feature is off)
 ```
 
 ### `crates/ombrac`
 
-Protocol layer: proofs of the shared secret (`auth.rs`) and the wire format (`protocol.rs`) with `ClientHello`, `ClientConnect`, `ServerConnectResponse`, `UdpPacket`, and `Address`. Messages are serialized with `bincode` and framed with length-delimited codec (`codec.rs`). UDP fragmentation/reassembly lives in `reassembly.rs`.
+Protocol layer: proofs of the shared secret (`auth.rs`) and the wire format (`protocol.rs`) with `ClientHello`, `ClientConnect`, `ServerConnectResponse`, `UdpPacket`, and `Address`. Messages are serialized with `bincode` and framed with length-delimited codec (`codec.rs`). UDP fragmentation/reassembly lives in `reassembly.rs`. What the configurations of client and server have in common is in `config.rs`, and the logs of the binaries in `logging.rs`, both behind features.
 
 ### `crates/ombrac-transport`
 
@@ -114,7 +126,7 @@ Server library and binary. Key modules:
 ### Features
 
 Both `ombrac-client` and `ombrac-server` share the same feature structure:
-- `tracing` (default) — enables `tracing` crate; without it, `ombrac-macros` provides no-op macros
+- `tracing` (default) — enables `tracing` crate; without it, the macros of `ombrac-macros` do nothing. Their arguments still count as used, so variables that are only logged need no `_` prefix or `#[cfg]`
 - `datagram` — enables QUIC datagram-based UDP forwarding
 - `endpoint-socks`, `endpoint-http` — individual endpoint types (client only)
 - `binary` / `full` — composite features for binary builds and full library builds
@@ -140,7 +152,7 @@ The layout of the hello, the proof in it and the refusals must stay the same in 
 
 ### Config
 
-Both binaries support a JSON config file (`-c config.json`) or CLI flags. Config structs are in `config/mod.rs` (`ServiceConfig`, `TransportConfig`, `EndpointConfig`). TLS modes: `tls` (built-in public CAs or custom CA), `m-tls` (mutual TLS), `insecure`.
+Both binaries support a JSON config file (`-c config.json`) or CLI flags. Each section (`TransportConfig`, `EndpointConfig`, `ConnectionConfig`) is one struct in `config/mod.rs`, read from the file with `serde` and from the command line with `clap`. For a new option, add the field, its line in `or`, which merges the sources, and its default. Client and server declare the QUIC options separately: in a nested struct (`#[serde(flatten)]`), misspelt fields would no longer be reported. TLS modes: `tls` (built-in public CAs or custom CA), `m-tls` (mutual TLS), `insecure`.
 
 ### Cross-compilation
 

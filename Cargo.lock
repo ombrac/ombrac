@@ -1575,10 +1575,15 @@ dependencies = [
  "bincode",
  "blake3",
  "bytes",
+ "clap",
  "moka",
  "serde",
+ "serde_ignored",
+ "serde_json",
  "tokio",
  "tokio-util",
+ "tracing-appender",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1600,14 +1605,11 @@ dependencies = [
  "ombrac-macros",
  "ombrac-transport",
  "serde",
- "serde_ignored",
  "serde_json",
  "thiserror",
  "tokio",
  "tokio-util",
  "tracing",
- "tracing-appender",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -1660,14 +1662,11 @@ dependencies = [
  "ombrac-transport",
  "rand",
  "serde",
- "serde_ignored",
  "serde_json",
  "thiserror",
  "tokio",
  "tokio-util",
  "tracing",
- "tracing-appender",
- "tracing-subscriber",
 ]
 
 [[package]]

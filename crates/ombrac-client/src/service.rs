@@ -1,5 +1,6 @@
 use std::io;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,22 +34,6 @@ pub enum Error {
 
     #[error("{0}")]
     Endpoint(String),
-}
-
-#[cfg(any(
-    feature = "endpoint-default",
-    feature = "endpoint-socks",
-    feature = "endpoint-http"
-))]
-macro_rules! require_config {
-    ($config_opt:expr, $field_name:expr) => {
-        $config_opt.ok_or_else(|| {
-            Error::Config(format!(
-                "'{}' is required but was not provided",
-                $field_name
-            ))
-        })
-    };
 }
 
 /// OmbracClient provides a simple, easy-to-use API for starting and managing
@@ -141,35 +126,36 @@ impl OmbracClient {
             .map_err(Error::Io)?,
         );
 
-        let mut _handles = Vec::new();
+        // Start the endpoints that are configured
+        let endpoints: Vec<Option<JoinHandle<()>>> = Vec::from([
+            #[cfg(feature = "endpoint-http")]
+            config.endpoint.http.map(|bind_addr| {
+                Self::spawn_endpoint(
+                    "HTTP",
+                    Self::serve_http(
+                        bind_addr,
+                        config.clone(),
+                        client.clone(),
+                        shutdown_tx.subscribe(),
+                    ),
+                )
+            }),
+            #[cfg(feature = "endpoint-socks")]
+            config.endpoint.socks.map(|bind_addr| {
+                Self::spawn_endpoint(
+                    "SOCKS",
+                    Self::serve_socks(
+                        bind_addr,
+                        config.clone(),
+                        client.clone(),
+                        shutdown_tx.subscribe(),
+                    ),
+                )
+            }),
+        ]);
+        let handles: Vec<_> = endpoints.into_iter().flatten().collect();
 
-        // Start HTTP endpoint if configured
-        #[cfg(feature = "endpoint-http")]
-        if config.endpoint.http.is_some() {
-            _handles.push(Self::spawn_endpoint(
-                "HTTP",
-                Self::endpoint_http_accept_loop(
-                    config.clone(),
-                    client.clone(),
-                    shutdown_tx.subscribe(),
-                ),
-            ));
-        }
-
-        // Start SOCKS endpoint if configured
-        #[cfg(feature = "endpoint-socks")]
-        if config.endpoint.socks.is_some() {
-            _handles.push(Self::spawn_endpoint(
-                "SOCKS",
-                Self::endpoint_socks_accept_loop(
-                    config.clone(),
-                    client.clone(),
-                    shutdown_tx.subscribe(),
-                ),
-            ));
-        }
-
-        if _handles.is_empty() {
+        if handles.is_empty() {
             return Err(Error::Config(
                 "no endpoints were configured or enabled, the service has nothing to do."
                     .to_string(),
@@ -179,7 +165,7 @@ impl OmbracClient {
         // Only the endpoints use this.
         drop(shutdown_tx);
 
-        Ok((client, _handles))
+        Ok((client, handles))
     }
 
     /// Rebind the transport to a new socket to ensure a clean state for reconnection.
@@ -226,8 +212,8 @@ impl OmbracClient {
         let _ = self.shutdown_tx.send(());
 
         for handle in self.handles {
-            if let Err(_err) = handle.await {
-                error!("task failed to shut down cleanly: {:?}", _err);
+            if let Err(err) = handle.await {
+                error!("task failed to shut down cleanly: {:?}", err);
             }
         }
 
@@ -235,35 +221,32 @@ impl OmbracClient {
         let _ = self.worker.run(async move { client.close().await }).await;
     }
 
-    #[cfg(any(
-        feature = "endpoint-default",
-        feature = "endpoint-socks",
-        feature = "endpoint-http"
-    ))]
+    #[cfg(any(feature = "endpoint-socks", feature = "endpoint-http"))]
     fn spawn_endpoint(
-        _name: &'static str,
+        name: &'static str,
         task: impl std::future::Future<Output = Result<()>> + Send + 'static,
     ) -> JoinHandle<()> {
         tokio::spawn(async move {
-            if let Err(_e) = task.await {
-                error!("the {_name} endpoint shut down due to an error: {_e}");
+            if let Err(e) = task.await {
+                error!("the {name} endpoint shut down due to an error: {e}");
             }
         })
     }
 
     #[cfg(feature = "endpoint-http")]
-    async fn endpoint_http_accept_loop(
+    async fn serve_http(
+        bind_addr: SocketAddr,
         config: Arc<ServiceConfig>,
-        ombrac: Arc<Client<QuicClient, QuicConnection>>,
+        client: Arc<Client<QuicClient, QuicConnection>>,
         mut shutdown_rx: broadcast::Receiver<()>,
     ) -> Result<()> {
         use crate::endpoint::http::Server as HttpServer;
-        let bind_addr = require_config!(config.endpoint.http, "endpoint.http")?;
+
         let socket = tokio::net::TcpListener::bind(bind_addr).await?;
 
         info!("starting http/https endpoint, listening on {bind_addr}");
 
-        HttpServer::new(ombrac)
+        HttpServer::new(client)
             .fast_open(config.endpoint.fast_open.unwrap_or(true))
             .accept_loop(socket, async {
                 let _ = shutdown_rx.recv().await;
@@ -273,19 +256,19 @@ impl OmbracClient {
     }
 
     #[cfg(feature = "endpoint-socks")]
-    async fn endpoint_socks_accept_loop(
+    async fn serve_socks(
+        bind_addr: SocketAddr,
         config: Arc<ServiceConfig>,
-        ombrac: Arc<Client<QuicClient, QuicConnection>>,
+        client: Arc<Client<QuicClient, QuicConnection>>,
         mut shutdown_rx: broadcast::Receiver<()>,
     ) -> Result<()> {
         use crate::endpoint::socks::Server as SocksServer;
 
-        let bind_addr = require_config!(config.endpoint.socks, "endpoint.socks")?;
         let socket = tokio::net::TcpListener::bind(bind_addr).await?;
 
         info!("starting socks endpoint, listening on {bind_addr}");
 
-        SocksServer::new(ombrac)
+        SocksServer::new(client)
             .fast_open(config.endpoint.fast_open.unwrap_or(true))
             .run(socket, async {
                 let _ = shutdown_rx.recv().await;
@@ -364,35 +347,27 @@ async fn quic_client_from_config(config: &ServiceConfig) -> io::Result<QuicClien
 
     quic_config.enable_zero_rtt = transport_cfg.zero_rtt.unwrap_or(true);
     if let Some(protocols) = &transport_cfg.alpn_protocols {
-        quic_config.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
+        quic_config.alpn_protocols = protocols.clone();
     }
 
-    match transport_cfg.tls_mode.unwrap_or(TlsMode::Tls) {
+    match transport_cfg.tls_mode.unwrap_or_default() {
         TlsMode::Tls => {
-            if let Some(ca) = &transport_cfg.ca_cert {
-                quic_config.root_ca_path = Some(ca.to_path_buf());
-            }
+            quic_config.root_ca_path = transport_cfg.ca_cert.clone();
         }
         TlsMode::MTls => {
-            quic_config.root_ca_path = Some(transport_cfg.ca_cert.clone().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "ca cert is required for mutual tls mode",
-                )
-            })?);
-            let client_cert = transport_cfg.client_cert.clone().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "client cert is required for mutual tls mode",
-                )
-            })?;
-            let client_key = transport_cfg.client_key.clone().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "client key is required for mutual tls mode",
-                )
-            })?;
-            quic_config.client_cert_key_paths = Some((client_cert, client_key));
+            let required = |path: &Option<PathBuf>, name: &str| {
+                path.clone().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{name} is required for mutual tls mode"),
+                    )
+                })
+            };
+            quic_config.root_ca_path = Some(required(&transport_cfg.ca_cert, "ca cert")?);
+            quic_config.client_cert_key_paths = Some((
+                required(&transport_cfg.client_cert, "client cert")?,
+                required(&transport_cfg.client_key, "client key")?,
+            ));
         }
         TlsMode::Insecure => {
             warn!("================================================================");

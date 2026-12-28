@@ -12,8 +12,6 @@ use tokio::sync::{OnceCell, Semaphore};
 use tokio::task::AbortHandle;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
-#[cfg(feature = "tracing")]
-use tracing::Instrument;
 
 use ombrac::metrics::Metrics;
 use ombrac::protocol::{Address, UdpPacket};
@@ -21,7 +19,7 @@ use ombrac::reassembly::UdpReassembler;
 use ombrac_macros::{info, warn};
 use ombrac_transport::Connection;
 
-use crate::connection::dns;
+use crate::connection::{dns, spawn_in_current_span};
 
 // --- Resource Limits ---
 const MAX_SESSIONS: u64 = 8192;
@@ -55,15 +53,8 @@ pub(crate) struct DatagramSession {
     ipv4: OnceCell<SessionSocket>,
     ipv6: OnceCell<SessionSocket>,
     upstream_bytes: AtomicU64,
-    // These three fields are only read from the eviction listener under the
-    // `tracing` feature for end-of-session logging. Suppress the warning when
-    // the feature is off rather than #[cfg]-gating the fields themselves —
-    // it keeps the constructor compatible across feature combinations.
-    #[cfg_attr(not(feature = "tracing"), allow(dead_code))]
     downstream_bytes: Arc<AtomicU64>,
-    #[cfg_attr(not(feature = "tracing"), allow(dead_code))]
     destination: Address,
-    #[cfg_attr(not(feature = "tracing"), allow(dead_code))]
     created_at: Instant,
 }
 
@@ -139,7 +130,6 @@ impl<C: Connection> DatagramTunnel<C> {
                     Ordering::Relaxed,
                 );
 
-                #[cfg(feature = "tracing")]
                 info!(
                     session_id = *session_id,
                     dest = %session.destination,
@@ -148,8 +138,6 @@ impl<C: Connection> DatagramTunnel<C> {
                     duration = session.created_at.elapsed().as_millis(),
                     reason = %"ok",
                 );
-                #[cfg(not(feature = "tracing"))]
-                let _ = session_id;
             })
             .build()
     }
@@ -185,7 +173,7 @@ impl<C: Connection> DatagramTunnel<C> {
                     match result {
                         Ok(packet_bytes) => {
                             if let Err(e) = self.handle_upstream_packet(packet_bytes).await {
-                                warn!("Failed to handle upstream packet: {}", e);
+                                warn!("failed to handle upstream packet: {}", e);
                             }
                         }
                         Err(e) if e.kind() == io::ErrorKind::TimedOut => {
@@ -206,7 +194,7 @@ impl<C: Connection> DatagramTunnel<C> {
         let packet = match UdpPacket::decode(&packet_bytes) {
             Ok(p) => p,
             Err(e) => {
-                warn!("Failed to decode udp packet from connection: {e}");
+                warn!("failed to decode udp packet from connection: {e}");
                 return Ok(()); // Not an IO error, just a bad packet
             }
         };
@@ -237,13 +225,13 @@ impl<C: Connection> DatagramTunnel<C> {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     let socket = Arc::clone(socket);
                     self.spawn_limited(async move {
-                        if let Err(_err) = socket.send_to(&data, dest).await {
-                            warn!("Failed to send udp packet to {address}: {_err}");
+                        if let Err(err) = socket.send_to(&data, dest).await {
+                            warn!("failed to send udp packet to {address}: {err}");
                         }
                     })
                     .await;
                 }
-                Err(_err) => warn!("Failed to send udp packet to {address}: {_err}"),
+                Err(err) => warn!("failed to send udp packet to {address}: {err}"),
             }
             return Ok(());
         }
@@ -254,22 +242,22 @@ impl<C: Connection> DatagramTunnel<C> {
         self.spawn_limited(async move {
             let dest = match lookup_host(&tunnel.dns_cache, &address).await {
                 Ok(dest) => dest,
-                Err(_err) => {
-                    warn!("Failed to resolve DNS for {address}: {_err}");
+                Err(err) => {
+                    warn!("failed to resolve DNS for {address}: {err}");
                     return; // Drop packet on error
                 }
             };
             let session = tunnel.get_or_create_session(session_id, &address).await;
             let socket = match tunnel.get_or_open_socket(session_id, &session, dest).await {
                 Ok(socket) => socket,
-                Err(_err) => {
-                    warn!("Failed to open a udp socket: {_err}");
+                Err(err) => {
+                    warn!("failed to open a udp socket: {err}");
                     return;
                 }
             };
             session.count_upstream(&data);
-            if let Err(_err) = socket.send_to(&data, dest).await {
-                warn!("Failed to send udp packet to {address}: {_err}");
+            if let Err(err) = socket.send_to(&data, dest).await {
+                warn!("failed to send udp packet to {address}: {err}");
             }
         })
         .await;
@@ -280,19 +268,14 @@ impl<C: Connection> DatagramTunnel<C> {
     /// Spawns a packet handler, after waiting for one of the limited permits.
     async fn spawn_limited(&self, handler: impl Future<Output = ()> + Send + 'static) {
         let Ok(permit) = self.semaphore.clone().acquire_owned().await else {
-            warn!("Semaphore closed, dropping packet");
+            warn!("semaphore closed, dropping packet");
             return;
         };
-        let future = async move {
+        spawn_in_current_span(async move {
             // Permit is automatically released when dropped
             let _permit = permit;
             handler.await;
-        };
-
-        #[cfg(not(feature = "tracing"))]
-        tokio::spawn(future);
-        #[cfg(feature = "tracing")]
-        tokio::spawn(future.in_current_span());
+        });
     }
 
     /// Retrieves an existing session or creates a new one.
@@ -374,13 +357,7 @@ impl<C: Connection> DatagramTunnel<C> {
             socket,
             downstream_bytes,
         };
-
-        #[cfg(not(feature = "tracing"))]
-        let abort = tokio::spawn(handler.accept_loop()).abort_handle();
-        #[cfg(feature = "tracing")]
-        let abort = tokio::spawn(handler.accept_loop()).abort_handle();
-
-        abort
+        tokio::spawn(handler.accept_loop()).abort_handle()
     }
 }
 
@@ -407,12 +384,12 @@ impl<C: Connection> DownstreamHandler<C> {
                             let data = Bytes::copy_from_slice(&buf[..len]);
                             self.downstream_bytes.fetch_add(len as u64, Ordering::Relaxed);
 
-                            if let Err(_err) = self.send_datagrams(address, data).await {
-                                warn!("failed to send packet to client, {_err}");
+                            if let Err(err) = self.send_datagrams(address, data).await {
+                                warn!("failed to send packet to client: {err}");
                             }
                         },
-                        Err(_err) => {
-                            warn!("failed to receiving from remote socket {_err}");
+                        Err(err) => {
+                            warn!("failed to receive from remote socket: {err}");
                         }
                     };
                 }

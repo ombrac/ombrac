@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 202" width="960" height="202" role="img" aria-labelledby="t" font-family="system-ui,-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="12">
+<title id="t">Speed of one download, Mbit/s</title>
+<style>
+.bg{fill:#ffffff}.ink{fill:#191919}.sub{fill:#5c5c5c}.us{fill:#257de0}.them{fill:#b8b8b8}.axis{stroke:#666666}
+@media (prefers-color-scheme:dark){.bg{fill:#161b22}.ink{fill:#f0f0f0}.sub{fill:#a8a8a8}.us{fill:#3987e5}.them{fill:#6b7078}.axis{stroke:#8a8a8a}}
+</style>
+<rect width="960" height="202" rx="6" class="bg"/>
+<text x="16" y="28" class="ink" font-size="16" font-weight="600">Speed of one download, Mbit/s</text>
+<text x="16" y="47" class="sub">Emulated networks, median of 3 runs. More is better. Each network has its own scale.</text>
+<text x="176" y="84" class="sub">Long link: 150 ms, 1 Gbit/s, 0.1% loss</text>
+<text x="166" y="108" class="ink" text-anchor="end" font-weight="600">ombrac 0.9.0</text>
+<path d="M176 96h173.3a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-173.3z" class="us"/>
+<text x="359.3" y="108" class="ink" font-weight="600">956</text>
+<text x="166" y="132" class="sub" text-anchor="end">Hysteria 2.14.1</text>
+<path d="M176 120h34.8a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-34.8z" class="them"/>
+<text x="220.8" y="132" class="ink">209</text>
+<text x="166" y="156" class="sub" text-anchor="end">TUIC (sing-box 1.14.11)</text>
+<path d="M176 144h27.3a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-27.3z" class="them"/>
+<text x="213.3" y="156" class="ink">169</text>
+<text x="166" y="180" class="sub" text-anchor="end">shadowsocks-rust 1.25.0</text>
+<path d="M176 168h16.0a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-16.0z" class="them"/>
+<text x="202" y="180" class="ink">108</text>
+<line x1="176" x2="176" y1="92" y2="188" class="axis"/>
+<text x="445.333" y="84" class="sub">Lossy link: 200 ms, 200 Mbit/s, 1% loss</text>
+<path d="M445.333 96h173.3a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-173.3z" class="us"/>
+<text x="628.7" y="108" class="ink" font-weight="600">187</text>
+<path d="M445.333 120h94.9a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-94.9z" class="them"/>
+<text x="550.3" y="132" class="ink">104</text>
+<path d="M445.333 144h83.7a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-83.7z" class="them"/>
+<text x="539" y="156" class="ink">93</text>
+<path d="M445.333 168h52.7a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-52.7z" class="them"/>
+<text x="508" y="180" class="ink">60</text>
+<line x1="445.333" x2="445.333" y1="92" y2="188" class="axis"/>
+<text x="714.667" y="84" class="sub">LAN, limited by the CPU</text>
+<path d="M714.667 96h105.8a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-105.8z" class="us"/>
+<text x="830.4" y="108" class="ink" font-weight="600">6,492</text>
+<path d="M714.667 120h43.0a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-43.0z" class="them"/>
+<text x="767.6" y="132" class="ink">2,777</text>
+<path d="M714.667 144h47.3a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-47.3z" class="them"/>
+<text x="771.9" y="156" class="ink">3,032</text>
+<path d="M714.667 168h173.3a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-173.3z" class="them"/>
+<text x="898" y="180" class="ink">10,489</text>
+<line x1="714.667" x2="714.667" y1="92" y2="188" class="axis"/>
+</svg>
