@@ -1,0 +1,30 @@
+name: Audit
+
+permissions:
+  contents: read
+
+# Looks for known vulnerabilities in the dependencies. New ones are found without
+# a change here, so this also runs on its own. GitHub sends a mail if it fails.
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  push:
+    branches: [ "main" ]
+    paths: [ "**/Cargo.toml", "Cargo.lock", "deny.toml", ".github/workflows/audit.yml" ]
+  pull_request:
+    branches: [ "main" ]
+    paths: [ "**/Cargo.toml", "Cargo.lock", "deny.toml", ".github/workflows/audit.yml" ]
+  workflow_dispatch:
+
+jobs:
+  advisories:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check for vulnerabilities
+        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        with:
+          command: check advisories

@@ -3,7 +3,10 @@ name: Release
 on:
   push:
     tags:
-      - '*'
+      - 'v*'
+
+permissions:
+  contents: read
 
 jobs:
   release:
@@ -14,10 +17,6 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - arch-name: aarch64-apple-darwin
-            os: macos-latest
-            target: aarch64-apple-darwin
-
           - arch-name: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
@@ -30,10 +29,6 @@ jobs:
             os: windows-latest
             target: aarch64-pc-windows-msvc
             file-ext: .exe
-
-          - arch-name: x86_64-apple-darwin
-            os: macos-latest
-            target: x86_64-apple-darwin
 
           - arch-name: x86_64-unknown-linux-gnu
             os: ubuntu-latest
@@ -52,13 +47,13 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           submodules: recursive
 
       - name: Install toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
@@ -114,9 +109,9 @@ jobs:
 
       - name: Test Release
         if: |
-          matrix.target == 'x86_64-apple-darwin' ||
           matrix.target == 'x86_64-pc-windows-msvc' ||
-          matrix.target == 'x86_64-unknown-linux-gnu'
+          matrix.target == 'x86_64-unknown-linux-gnu' ||
+          matrix.target == 'x86_64-unknown-linux-musl'
         run: cargo test --release --verbose --target ${{ matrix.target }}
 
       - name: Move Binaries
@@ -136,11 +131,66 @@ jobs:
           openssl dgst -sha256 -r ombrac-${{ matrix.arch-name }}.tar.gz > ombrac-${{ matrix.arch-name }}.tar.gz.sha256sum
 
       - name: Release
-        uses: ncipollo/release-action@main
+        uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd # v1.21.0
         with:
           artifacts: |
             artifacts/ombrac-${{ matrix.arch-name }}.tar.gz
             artifacts/ombrac-${{ matrix.arch-name }}.tar.gz.sha256sum
+          allowUpdates: true
+          artifactErrorsFailBuild: true
+          omitName: true
+          omitBody: true
+          omitNameDuringUpdate: true
+          omitBodyDuringUpdate: true
+          omitDraftDuringUpdate: true
+
+  # Nothing waits for this job. It can take hours until GitHub has a computer with
+  # macOS, and the images and crates don't need it.
+  release-macos:
+    permissions:
+      contents: write
+
+    runs-on: macos-latest
+
+    env:
+      TARGETS: aarch64-apple-darwin x86_64-apple-darwin
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - name: Build Release
+        run: |
+          for target in $TARGETS; do
+            cargo build --release --verbose --bin ombrac-client --features binary --target $target
+            cargo build --release --verbose --bin ombrac-server --features binary --target $target
+          done
+
+      - name: Test Release
+        run: cargo test --release --verbose --target aarch64-apple-darwin
+
+      - name: Compressed
+        run: |
+          mkdir -p artifacts
+          for target in $TARGETS; do
+            archive=ombrac-$target.tar.gz
+            tar -czvf artifacts/$archive -C target/$target/release ./ombrac-client ./ombrac-server
+            (cd artifacts && openssl dgst -sha256 -r $archive > $archive.sha256sum)
+          done
+
+      - name: Release
+        uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd # v1.21.0
+        with:
+          artifacts: artifacts/*
           allowUpdates: true
           artifactErrorsFailBuild: true
           omitName: true
@@ -181,7 +231,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Normalize Image Name
         run: |
@@ -189,10 +239,10 @@ jobs:
           echo "IMAGE_NAME=$LOWER_NAME" >> $GITHUB_ENV
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@master
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to the Container registry
-        uses: docker/login-action@master
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -200,13 +250,13 @@ jobs:
 
       - name: Extract metadata (tags, labels) for Docker image
         id: meta
-        uses: docker/metadata-action@master
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
 
       - name: Build and push by digest
         id: build
-        uses: docker/build-push-action@master
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./Dockerfile
@@ -224,7 +274,7 @@ jobs:
           touch "/tmp/digests/${digest#sha256:}"
 
       - name: Upload digest
-        uses: actions/upload-artifact@main
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digests-${{ matrix.target }}-${{ matrix.arch }}
           path: /tmp/digests/*
@@ -250,7 +300,7 @@ jobs:
 
     steps:
       - name: Log in to the Container registry
-        uses: docker/login-action@master
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -263,7 +313,7 @@ jobs:
 
       - name: Extract metadata (tags, labels) for Docker image
         id: meta
-        uses: docker/metadata-action@master
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
@@ -272,7 +322,7 @@ jobs:
             type=raw,value=latest,enable=${{ github.ref == format('refs/tags/{0}', github.event.repository.default_branch) || startsWith(github.ref, 'refs/heads/release') }}
 
       - name: Download digests
-        uses: actions/download-artifact@main
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: digests-${{ matrix.target }}-*
           merge-multiple: true
@@ -301,13 +351,13 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           submodules: recursive
 
       - name: Install toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
 
