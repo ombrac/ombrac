@@ -26,6 +26,32 @@ Responses travel back through the same tunnel, making the connection full-duplex
 - UDP tunneling over QUIC datagrams
 - Automatic reconnect, configurable idle timeouts, SIGTERM-aware shutdown
 
+## Performance
+
+Long distances and lost packets slow most tunnels down. Ombrac still fills the link: with a round trip of 150 ms and 0.1% packet loss, one download gets 956 Mbit/s out of 1 Gbit/s. That is more than 4 times as much as through Hysteria 2 or TUIC.
+
+<p align="center">
+  <img src="./docs/benchmark-overview.svg" alt="Speed of one download through ombrac, Hysteria 2, TUIC and shadowsocks on three networks" width="960">
+</p>
+
+| | ombrac<br>0.9.0 | Hysteria 2<br>2.14.1 | TUIC<br>sing-box 1.14.11 | shadowsocks<br>shadowsocks-rust 1.25.0 |
+|---|--:|--:|--:|--:|
+| **Long link**: 150 ms, 1 Gbit/s, 0.1% loss | | | | |
+| One download, Mbit/s | **956** | 209 | 169 | 108 ¹ |
+| 16 downloads, Mbit/s | **955** | 683 | 552 | **960** |
+| First two seconds of a download, Mbit/s | **391** | 64 | 56 | 33 |
+| First byte on a new connection, ms | **151** | 303 | **152** | 302 |
+| Peak memory of the server, one download, MiB | 89 | 49 | 69 | **9** |
+| **Lossy link**: 200 ms, 200 Mbit/s, 1% loss | | | | |
+| One download, Mbit/s | **187** | 104 | 93 | 60 |
+| **LAN** | | | | |
+| One download, Mbit/s | 6,492 | 2,777 | 3,032 | **10,489** |
+| CPU time of the server per GB, seconds | 1.2 | 3.5 | 3.3 | **0.7** |
+
+¹ Held back by the default TCP send buffer of Linux. With a buffer of 64 MiB, shadowsocks reaches 438 Mbit/s.
+
+Measured on 27 December 2026 with the published binaries and their default settings, except that TUIC used BBR, which suits it better on links with loss. The numbers are medians of 3 runs on one 4-core VM with emulated links, not on the Internet. The [Benchmark Report](./docs/benchmarks.md) has all results, also those where ombrac is behind, and the [benchmark tool](./benches/README.md) lets you repeat them.
+
 ## Installation
 
 ```bash

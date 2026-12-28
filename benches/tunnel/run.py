@@ -54,8 +54,8 @@ DEFAULT_SCENARIOS = [s for s in SCENARIOS if not s.startswith("home")]
 # Releases are pinned, so everyone who runs this compares the same versions.
 DOWNLOADS = {
     "hysteria": (
-        "https://github.com/apernet/hysteria/releases/download/app/v2.13.0/hysteria-linux-amd64",
-        "907ba8c9693edb104b20582681fb7dc15639d5b64a9cbb616a7b539190a86691",
+        "https://github.com/apernet/hysteria/releases/download/app/v2.14.1/hysteria-linux-amd64",
+        "365d2ad2c8c3c5318930ed85f9ed2c204154af4159da327d44253f66fc200115",
         ["hysteria"],
     ),
     "sing-box": (
