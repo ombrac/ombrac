@@ -4,7 +4,7 @@ use aws_lc_rs::aead;
 use bytes::BytesMut;
 pub use rustls::Error;
 use rustls::{
-    self, CipherSuite,
+    self, CipherSuite, HandshakeKind,
     client::danger::ServerCertVerifier,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
     quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Space, Suite, Version},
@@ -116,7 +116,14 @@ impl crypto::Session for TlsSession {
                 Connection::Client(_) => false,
                 Connection::Server(ref session) => session.server_name().is_some(),
             };
-            if self.inner.alpn_protocol().is_some() || have_server_name || !self.is_handshaking() {
+            // After a HelloRetryRequest, the server knows the name but picks the protocol only
+            // from the client's next ClientHello
+            if self.inner.alpn_protocol().is_some()
+                || (have_server_name
+                    && self.inner.handshake_kind()
+                        != Some(HandshakeKind::FullWithHelloRetryRequest))
+                || !self.is_handshaking()
+            {
                 self.got_handshake_data = true;
                 return Ok(true);
             }
@@ -554,9 +561,10 @@ pub(crate) fn configured_provider() -> Arc<rustls::crypto::CryptoProvider> {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     // The tests count packets. A ClientHello with a post-quantum key takes two.
     #[cfg(test)]
-    provider
-        .kx_groups
-        .retain(|group| group.name() == rustls::NamedGroup::X25519);
+    provider.kx_groups.retain(|group| {
+        use rustls::NamedGroup::{X25519, secp256r1, secp384r1};
+        matches!(group.name(), X25519 | secp256r1 | secp384r1)
+    });
     Arc::new(provider)
 }
 

@@ -81,7 +81,7 @@ pub trait Controller: Send + Sync {
         ControllerMetrics {
             congestion_window: self.window(),
             ssthresh: None,
-            pacing_rate: self.pacing_rate().map(|rate| rate * 8),
+            pacing_rate: self.pacing_rate().map(|rate| rate.saturating_mul(8)),
         }
     }
 
