@@ -274,6 +274,17 @@ impl RecvStream {
         Ok(())
     }
 
+    /// See [`crate::proto::RecvStream::set_window()`]
+    pub fn set_window(&mut self, window: VarInt) -> Result<(), ClosedStream> {
+        let mut conn = self.conn.state.lock("RecvStream::set_window");
+        if self.is_0rtt && conn.check_0rtt().is_err() {
+            return Ok(());
+        }
+        conn.inner.recv_stream(self.stream).set_window(window)?;
+        conn.wake();
+        Ok(())
+    }
+
     /// Check if this stream has been opened during 0-RTT.
     ///
     /// In which case any non-idempotent request should be considered dangerous at the application
@@ -345,6 +356,8 @@ impl RecvStream {
         T: FnMut(&mut Chunks) -> ReadStatus<U>,
     {
         use crate::proto::ReadError::*;
+        use std::collections::hash_map::Entry;
+
         if self.all_data_read {
             return Poll::Ready(Ok(None));
         }
@@ -373,6 +386,8 @@ impl RecvStream {
             ReadStatus::Readable(read) => Poll::Ready(Ok(Some(read))),
             ReadStatus::Finished(read) => {
                 self.all_data_read = true;
+                // Stream is dead, cleanup stale waker
+                conn.blocked_readers.remove(&self.stream);
                 Poll::Ready(Ok(read))
             }
             ReadStatus::Failed(read, Blocked) => match read {
@@ -381,7 +396,14 @@ impl RecvStream {
                     if let Some(ref x) = conn.error {
                         return Poll::Ready(Err(ReadError::ConnectionLost(x.clone())));
                     }
-                    conn.blocked_readers.insert(self.stream, cx.waker().clone());
+                    match conn.blocked_readers.entry(self.stream) {
+                        Entry::Occupied(mut entry) => {
+                            entry.get_mut().clone_from(cx.waker());
+                        }
+                        Entry::Vacant(entry) => {
+                            entry.insert(cx.waker().clone());
+                        }
+                    }
                     Poll::Pending
                 }
             },
@@ -389,6 +411,8 @@ impl RecvStream {
                 None => {
                     self.all_data_read = true;
                     self.reset = Some(error_code);
+                    // Stream is dead, cleanup stale waker
+                    conn.blocked_readers.remove(&self.stream);
                     Poll::Ready(Err(ReadError::Reset(error_code)))
                 }
                 done => {
@@ -466,19 +490,18 @@ impl Drop for RecvStream {
     fn drop(&mut self) {
         if self.all_data_read {
             debug_assert!(
-                !self
-                    .conn
+                self.conn
                     .state
-                    .lock("RecvStream:drop")
-                    .blocked_readers
-                    .contains_key(&self.stream),
+                    .lock_for_drop("RecvStream::drop")
+                    .is_none_or(|conn| !conn.blocked_readers.contains_key(&self.stream)),
                 "Stream {} should not have a blocked reader when all data read is true",
                 self.stream
             );
             return;
         }
-        let mut conn = self.conn.state.lock("RecvStream::drop");
-
+        let Some(mut conn) = self.conn.state.lock_for_drop("RecvStream::drop") else {
+            return;
+        };
         // clean up any previously registered wakers
         conn.blocked_readers.remove(&self.stream);
 

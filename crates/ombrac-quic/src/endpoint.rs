@@ -9,7 +9,7 @@ use std::{
     pin::Pin,
     str,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll, Waker},
@@ -21,7 +21,6 @@ use crate::proto::{
 };
 use crate::runtime::default_runtime;
 use crate::{
-    Instant,
     runtime::{AsyncUdpSocket, Runtime},
     udp_transmit,
 };
@@ -228,7 +227,7 @@ impl Endpoint {
         Ok(endpoint
             .recv_state
             .connections
-            .insert(ch, conn, socket, self.runtime.clone()))
+            .insert(ch, conn, socket, false, self.runtime.clone()))
     }
 
     /// Switch to a new UDP socket
@@ -318,7 +317,7 @@ impl Endpoint {
         loop {
             {
                 let endpoint = &mut *self.inner.state.lock().unwrap();
-                if endpoint.recv_state.connections.is_empty() {
+                if endpoint.is_idle() {
                     break;
                 }
                 // Construct future while lock is held to avoid race
@@ -366,18 +365,15 @@ impl Future for EndpointDriver {
             endpoint.driver = Some(cx.waker().clone());
         }
 
-        let now = endpoint.runtime.now();
         let mut keep_going = false;
-        keep_going |= endpoint.drive_recv(cx, now)?;
+        keep_going |= endpoint.drive_recv(cx)?;
         keep_going |= endpoint.handle_events(cx, &self.0.shared);
 
         if !endpoint.recv_state.incoming.is_empty() {
             self.0.shared.incoming.notify_waiters();
         }
 
-        if self.0.shared.ref_count.load(Ordering::Relaxed) == 0
-            && endpoint.recv_state.connections.is_empty()
-        {
+        if self.0.shared.ref_count.load(Ordering::Relaxed) == 0 && endpoint.is_idle() {
             Poll::Ready(Ok(()))
         } else {
             drop(endpoint);
@@ -394,12 +390,17 @@ impl Future for EndpointDriver {
 
 impl Drop for EndpointDriver {
     fn drop(&mut self) {
-        let mut endpoint = self.0.state.lock().unwrap();
+        // The driver may have panicked while holding this lock. Still notify its dependents.
+        let mut endpoint = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
         endpoint.driver_lost = true;
         self.0.shared.incoming.notify_waiters();
         // Drop all outgoing channels, signaling the termination of the endpoint to the associated
         // connections.
         endpoint.recv_state.connections.senders.clear();
+        // Clearing the senders is what makes the endpoint idle, but a waiter already parked on
+        // `idle` only re-reads that after being notified, and with the driver gone nothing else
+        // can wake it.
+        self.0.shared.idle.notify_waiters();
     }
 }
 
@@ -415,21 +416,46 @@ impl EndpointInner {
         incoming: crate::proto::Incoming,
         server_config: Option<Arc<ServerConfig>>,
     ) -> Result<Connecting, ConnectionError> {
-        let mut state = self.state.lock().unwrap();
         let mut response_buffer = Vec::new();
-        let now = state.runtime.now();
-        match state
-            .inner
-            .accept(incoming, now, &mut response_buffer, server_config)
-        {
+
+        // Phase 1: reserve endpoint state for the connection under the lock.
+        let accepting = {
+            let mut state = self.state.lock().unwrap();
+            let now = state.runtime.now();
+            match state
+                .inner
+                .start_accept(incoming, now, &mut response_buffer, server_config)
+            {
+                Ok(accepting) => {
+                    state.pending_accepts += 1;
+                    accepting
+                }
+                Err(error) => {
+                    if let Some(transmit) = error.response {
+                        respond(transmit, &response_buffer, &*state.socket);
+                    }
+                    return Err(error.cause);
+                }
+            }
+        };
+
+        // Phase 2: TLS session setup, connection construction, and first-packet handling,
+        // without holding the lock.
+        let accepted = accepting.accept();
+
+        // Phase 3: register the connection, or release the reservation, under the lock.
+        let mut state = self.state.lock().unwrap();
+        state.pending_accepts -= 1;
+        let result = match state.inner.finish_accept(accepted, &mut response_buffer) {
             Ok((handle, conn)) => {
                 state.stats.accepted_handshakes += 1;
                 let socket = state.socket.clone();
                 let runtime = state.runtime.clone();
+                let driver_lost = state.driver_lost;
                 Ok(state
                     .recv_state
                     .connections
-                    .insert(handle, conn, socket, runtime))
+                    .insert(handle, conn, socket, driver_lost, runtime))
             }
             Err(error) => {
                 if let Some(transmit) = error.response {
@@ -437,11 +463,20 @@ impl EndpointInner {
                 }
                 Err(error.cause)
             }
+        };
+        // Failed accepts and accepts completed after driver loss cannot rely on a Drained event
+        // being processed to wake idle waiters.
+        if state.is_idle() {
+            self.shared.idle.notify_waiters();
         }
+        result
     }
 
     pub(crate) fn refuse(&self, incoming: crate::proto::Incoming) {
-        let mut state = self.state.lock().unwrap();
+        // Also called by Incoming::drop, which must tolerate a driver panic.
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
         state.stats.refused_handshakes += 1;
         let mut response_buffer = Vec::new();
         let transmit = state.inner.refuse(incoming, &mut response_buffer);
@@ -480,6 +515,8 @@ pub(crate) struct State {
     driver_lost: bool,
     runtime: Arc<dyn Runtime>,
     stats: EndpointStats,
+    /// Connections in the process of being accepted
+    pending_accepts: usize,
 }
 
 #[derive(Debug)]
@@ -491,21 +528,21 @@ pub(crate) struct Shared {
 }
 
 impl State {
-    fn drive_recv(&mut self, cx: &mut Context, now: Instant) -> Result<bool, io::Error> {
+    fn drive_recv(&mut self, cx: &mut Context) -> Result<bool, io::Error> {
         let get_time = || self.runtime.now();
         self.recv_state.recv_limiter.start_cycle(get_time);
         if let Some(socket) = &self.prev_socket {
             // We don't care about the `PollProgress` from old sockets.
             let poll_res =
                 self.recv_state
-                    .poll_socket(cx, &mut self.inner, &**socket, &*self.runtime, now);
+                    .poll_socket(cx, &mut self.inner, &**socket, &*self.runtime);
             if poll_res.is_err() {
                 self.prev_socket = None;
             }
         };
         let poll_res =
             self.recv_state
-                .poll_socket(cx, &mut self.inner, &*self.socket, &*self.runtime, now);
+                .poll_socket(cx, &mut self.inner, &*self.socket, &*self.runtime);
         self.recv_state.recv_limiter.finish_cycle(get_time);
         let poll_res = poll_res?;
         if poll_res.received_connection_packet {
@@ -528,7 +565,7 @@ impl State {
 
             if event.is_drained() {
                 self.recv_state.connections.senders.remove(&ch);
-                if self.recv_state.connections.is_empty() {
+                if self.is_idle() {
                     shared.idle.notify_waiters();
                 }
             }
@@ -546,6 +583,10 @@ impl State {
         }
 
         true
+    }
+
+    fn is_idle(&self) -> bool {
+        self.recv_state.connections.is_empty() && self.pending_accepts == 0
     }
 }
 
@@ -606,6 +647,7 @@ impl ConnectionSet {
         handle: ConnectionHandle,
         conn: crate::proto::Connection,
         socket: Arc<dyn AsyncUdpSocket>,
+        driver_lost: bool,
         runtime: Arc<dyn Runtime>,
     ) -> Connecting {
         let (send, recv) = mpsc::unbounded_channel();
@@ -616,7 +658,14 @@ impl ConnectionSet {
             })
             .unwrap();
         }
-        self.senders.insert(handle, send);
+        match driver_lost {
+            // Close the event channel before spawning the connection driver, so it cannot
+            // transmit a handshake after the endpoint driver has stopped.
+            true => drop(send),
+            false => {
+                self.senders.insert(handle, send);
+            }
+        }
         Connecting::new(handle, conn, self.sender.clone(), recv, socket, runtime)
     }
 
@@ -700,6 +749,7 @@ impl EndpointRef {
                 recv_state,
                 runtime,
                 stats: EndpointStats::default(),
+                pending_accepts: 0,
             }),
         }))
     }
@@ -718,7 +768,7 @@ impl Drop for EndpointRef {
             return;
         }
 
-        let endpoint = &mut *self.0.state.lock().unwrap();
+        let endpoint = &mut *self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
         // If the driver is about to be on its own, ensure it can shut down if the last
         // connection is gone.
         if let Some(task) = endpoint.driver.take() {
@@ -772,7 +822,6 @@ impl RecvState {
         endpoint: &mut crate::proto::Endpoint,
         socket: &dyn AsyncUdpSocket,
         runtime: &dyn Runtime,
-        now: Instant,
     ) -> Result<PollProgress, io::Error> {
         let mut received_connection_packet = false;
         let mut metas = [RecvMeta::default(); BATCH_SIZE];
@@ -790,6 +839,8 @@ impl RecvState {
         loop {
             match socket.poll_recv(cx, &mut iovs, &mut metas) {
                 Poll::Ready(Ok(msgs)) => {
+                    // A stale timestamp can predate the send time of an acknowledged packet
+                    let now = runtime.now();
                     self.recv_limiter.record_work(msgs);
                     for (meta, buf) in metas.iter().zip(iovs.iter()).take(msgs) {
                         let mut data: BytesMut = buf[0..meta.len].into();
@@ -840,7 +891,7 @@ impl RecvState {
                 // Ignore ECONNRESET as it's undefined in QUIC and may be injected by an
                 // attacker
                 Poll::Ready(Err(ref e)) if e.kind() == io::ErrorKind::ConnectionReset => {
-                    continue;
+                    self.recv_limiter.record_work(1);
                 }
                 Poll::Ready(Err(e)) => {
                     return Err(e);
@@ -873,4 +924,131 @@ struct PollProgress {
     received_connection_packet: bool,
     /// Whether datagram handling was interrupted early by the work limiter for fairness
     keep_going: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
+        pin::pin,
+    };
+
+    use super::*;
+    use crate::{Instant, UdpPoller, runtime::TokioRuntime};
+
+    #[test]
+    fn endpoint_driver_panic_does_not_abort() {
+        let endpoint = EndpointRef::new(
+            Arc::new(PanickingSocket),
+            crate::proto::Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None),
+            false,
+            Arc::new(TokioRuntime),
+        );
+        let mut incoming = pin!(endpoint.shared.incoming.notified());
+        let mut idle = pin!(endpoint.shared.idle.notified());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(incoming.as_mut().poll(&mut cx).is_pending());
+        assert!(idle.as_mut().poll(&mut cx).is_pending());
+
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            // Own the driver inside the catch boundary so that it is dropped during unwinding.
+            let mut driver = pin!(EndpointDriver(endpoint.clone()));
+            let _ = driver.as_mut().poll(&mut cx);
+        }))
+        .unwrap_err();
+
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"receive panic"));
+        assert!(endpoint.state.is_poisoned());
+        assert!(endpoint.state.lock().unwrap_err().into_inner().driver_lost);
+        assert!(incoming.as_mut().poll(&mut cx).is_ready());
+        assert!(idle.as_mut().poll(&mut cx).is_ready());
+    }
+
+    #[test]
+    fn ignored_receive_errors_respect_work_budget() {
+        let mut endpoint =
+            crate::proto::Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut state = RecvState::new(tx, 1, &endpoint);
+        let now = Instant::now();
+
+        // Calibrate the next receive cycles to allow two work items each.
+        state.recv_limiter.start_cycle(|| now);
+        state.recv_limiter.record_work(2);
+        state.recv_limiter.finish_cycle(|| now + RECV_TIME_BOUND);
+
+        let socket = ErrorSocket {
+            remaining: Mutex::new(5),
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+        for (remaining, keep_going) in [(3, true), (1, true), (0, false)] {
+            state.recv_limiter.start_cycle(|| now);
+            let progress = state
+                .poll_socket(&mut cx, &mut endpoint, &socket, &TokioRuntime)
+                .unwrap();
+            state.recv_limiter.finish_cycle(|| now);
+            assert_eq!(*socket.remaining.lock().unwrap(), remaining);
+            assert_eq!(progress.keep_going, keep_going);
+            assert!(!progress.received_connection_packet);
+        }
+    }
+
+    #[derive(Debug)]
+    struct PanickingSocket;
+
+    impl AsyncUdpSocket for PanickingSocket {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            unreachable!("panicking receive must not produce responses")
+        }
+
+        fn try_send(&self, _transmit: &udp::Transmit) -> io::Result<()> {
+            unreachable!("panicking receive must not produce responses")
+        }
+
+        fn poll_recv(
+            &self,
+            _cx: &mut Context<'_>,
+            _bufs: &mut [IoSliceMut<'_>],
+            _meta: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            panic!("receive panic");
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok("127.0.0.1:0".parse().unwrap())
+        }
+    }
+
+    #[derive(Debug)]
+    struct ErrorSocket {
+        remaining: Mutex<usize>,
+    }
+
+    impl AsyncUdpSocket for ErrorSocket {
+        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+            unreachable!("ignored receive errors must not produce responses")
+        }
+
+        fn try_send(&self, _transmit: &udp::Transmit) -> io::Result<()> {
+            unreachable!("ignored receive errors must not produce responses")
+        }
+
+        fn poll_recv(
+            &self,
+            _cx: &mut Context<'_>,
+            _bufs: &mut [IoSliceMut<'_>],
+            _meta: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            let mut remaining = self.remaining.lock().unwrap();
+            if *remaining == 0 {
+                return Poll::Pending;
+            }
+            *remaining -= 1;
+            Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok("127.0.0.1:0".parse().unwrap())
+        }
+    }
 }

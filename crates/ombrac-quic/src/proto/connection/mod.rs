@@ -18,7 +18,6 @@ use crate::proto::{
     Dir, Duration, EndpointConfig, Frame, Instant, MAX_CID_SIZE, MAX_STREAM_COUNT,
     MIN_INITIAL_SIZE, Side, StreamId, TIMER_GRANULARITY, TokenStore, Transmit, TransportError,
     TransportErrorCode, VarInt,
-    cid_generator::ConnectionIdGenerator,
     cid_queue::CidQueue,
     coding::BufMutExt,
     config::{ServerConfig, TransportConfig},
@@ -244,22 +243,23 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub(crate) fn new(
-        endpoint_config: Arc<EndpointConfig>,
-        config: Arc<TransportConfig>,
-        init_cid: ConnectionId,
-        loc_cid: ConnectionId,
-        rem_cid: ConnectionId,
-        remote: SocketAddr,
-        local_ip: Option<IpAddr>,
-        crypto: Box<dyn crypto::Session>,
-        cid_gen: &dyn ConnectionIdGenerator,
-        now: Instant,
-        version: u32,
-        allow_mtud: bool,
-        rng_seed: [u8; 32],
-        side_args: SideArgs,
-    ) -> Self {
+    pub(crate) fn new(crypto: Box<dyn crypto::Session>, args: ConnectionArgs) -> Self {
+        let ConnectionArgs {
+            endpoint_config,
+            transport_config: config,
+            init_cid,
+            loc_cid,
+            rem_cid,
+            remote,
+            local_ip,
+            local_cid_len,
+            local_cid_lifetime,
+            now,
+            version,
+            allow_mtud,
+            rng_seed,
+            side_args,
+        } = args;
         let pref_addr_cid = side_args.pref_addr_cid();
         let path_validated = side_args.path_validated();
         let connection_side = ConnectionSide::from(side_args);
@@ -280,8 +280,8 @@ impl Connection {
             handshake_cid: loc_cid,
             rem_handshake_cid: rem_cid,
             local_cid_state: CidState::new(
-                cid_gen.cid_len(),
-                cid_gen.cid_lifetime(),
+                local_cid_len,
+                local_cid_lifetime,
                 now,
                 if pref_addr_cid.is_some() { 2 } else { 1 },
             ),
@@ -934,8 +934,10 @@ impl Connection {
             self.path.congestion.on_app_limited(now);
         }
 
-        // Send MTU probe if necessary
-        if buf.is_empty() && self.state.is_established() {
+        // Send MTU probe if necessary. Only probe validated paths: probes bypass the
+        // anti-amplification check above, and until a migrated path is validated, its budget is
+        // needed for PATH_CHALLENGE.
+        if buf.is_empty() && self.state.is_established() && self.path.validated {
             let space_id = SpaceId::Data;
             let probe_size = self
                 .path
@@ -1106,6 +1108,15 @@ impl Connection {
     pub fn handle_event(&mut self, event: ConnectionEvent) {
         use ConnectionEventInner::*;
         match event.0 {
+            CidsExhausted(now) => {
+                if !self.state.is_closed() {
+                    self.error = Some(ConnectionError::CidsExhausted);
+                    self.close_inner(
+                        now,
+                        TransportError::INTERNAL_ERROR("connection ID allocation exhausted").into(),
+                    );
+                }
+            }
             Datagram(DatagramConnectionEvent {
                 now,
                 remote,
@@ -2033,6 +2044,7 @@ impl Connection {
         );
 
         self.process_decrypted_packet(now, remote, Some(packet_number), packet.into())?;
+        self.finish_packet(now, remote, Ok(()), false, false);
         if let Some(data) = remaining {
             self.handle_coalesced(now, remote, ecn, data);
         }
@@ -2252,6 +2264,7 @@ impl Connection {
             partial_decode,
             &self.spaces,
             self.zero_rtt_crypto.as_ref(),
+            self.side.side(),
             self.peer_params.stateless_reset_token,
         ) {
             self.handle_packet(now, remote, ecn, decoded.packet, decoded.stateless_reset);
@@ -2344,26 +2357,49 @@ impl Connection {
                         return;
                     }
 
-                    if !self.state.is_closed() {
-                        let spin = match packet.header {
-                            Header::Short { spin, .. } => spin,
-                            _ => false,
-                        };
-                        self.on_packet_authenticated(
-                            now,
-                            packet.header.space(),
-                            ecn,
-                            number,
-                            spin,
-                            packet.header.is_1rtt(),
-                        );
-                    }
-
-                    self.process_decrypted_packet(now, remote, number, packet)
+                    self.process_authenticated_packet(now, remote, ecn, number, packet)
                 }
             }
         };
 
+        self.finish_packet(now, remote, result, was_closed, was_drained);
+    }
+
+    /// Process a packet that has been decrypted and authenticated
+    fn process_authenticated_packet(
+        &mut self,
+        now: Instant,
+        remote: SocketAddr,
+        ecn: Option<EcnCodepoint>,
+        number: Option<u64>,
+        packet: Packet,
+    ) -> Result<(), ConnectionError> {
+        if !self.state.is_closed() {
+            let spin = match packet.header {
+                Header::Short { spin, .. } => spin,
+                _ => false,
+            };
+            self.on_packet_authenticated(
+                now,
+                packet.header.space(),
+                ecn,
+                number,
+                spin,
+                packet.header.is_1rtt(),
+            );
+        }
+        self.process_decrypted_packet(now, remote, number, packet)
+    }
+
+    /// Apply the state transitions that follow processing a packet
+    fn finish_packet(
+        &mut self,
+        now: Instant,
+        remote: SocketAddr,
+        result: Result<(), ConnectionError>,
+        was_closed: bool,
+        was_drained: bool,
+    ) {
         // State transitions for error cases
         if let Err(conn_err) = result {
             self.error = Some(conn_err.clone());
@@ -2742,7 +2778,8 @@ impl Connection {
         let mut close = None;
         let payload_len = payload.len();
         let mut ack_eliciting = false;
-        for result in frame::Iter::new(payload)? {
+        let mut frames = frame::Iter::new(payload)?;
+        while let Some((result, frame_size)) = frames.next_with_size() {
             let frame = result?;
             let span = match frame {
                 Frame::Padding => continue,
@@ -2768,15 +2805,10 @@ impl Connection {
             }
 
             let _guard = span.as_ref().map(|x| x.enter());
-            if packet.header.is_0rtt() {
-                match frame {
-                    Frame::Crypto(_) | Frame::Close(Close::Application(_)) => {
-                        return Err(TransportError::PROTOCOL_VIOLATION(
-                            "illegal frame type in 0-RTT",
-                        ));
-                    }
-                    _ => {}
-                }
+            if packet.header.is_0rtt() && !frame.allow_in_0rtt() {
+                let mut err = TransportError::PROTOCOL_VIOLATION("illegal frame type in 0-RTT");
+                err.frame = Some(frame.ty());
+                return Err(err);
             }
             ack_eliciting |= frame.is_ack_eliciting();
 
@@ -2962,6 +2994,14 @@ impl Connection {
                     token_store.insert(server_name, token);
                 }
                 Frame::Datagram(datagram) => {
+                    // The transport parameter limits the encoded frame size, not its heap usage.
+                    if self
+                        .config
+                        .datagram_receive_buffer_size
+                        .is_some_and(|window| frame_size > window.min(u16::MAX.into()))
+                    {
+                        return Err(TransportError::PROTOCOL_VIOLATION("oversized datagram"));
+                    }
                     if self
                         .datagrams
                         .received(datagram, &self.config.datagram_receive_buffer_size)?
@@ -3625,6 +3665,7 @@ impl Connection {
             first_decode.clone(),
             &self.spaces,
             self.zero_rtt_crypto.as_ref(),
+            self.side.side(),
             self.peer_params.stateless_reset_token,
         )?;
 
@@ -3860,6 +3901,27 @@ impl From<SideArgs> for ConnectionSide {
     }
 }
 
+/// Parameters to `Connection::new` other than the TLS session
+pub(crate) struct ConnectionArgs {
+    pub(crate) endpoint_config: Arc<EndpointConfig>,
+    pub(crate) transport_config: Arc<TransportConfig>,
+    /// Destination CID of the first Initial packet sent by the client
+    pub(crate) init_cid: ConnectionId,
+    /// CID initially issued to the peer for addressing this connection
+    pub(crate) loc_cid: ConnectionId,
+    /// CID initially issued by the peer for addressing it
+    pub(crate) rem_cid: ConnectionId,
+    pub(crate) remote: SocketAddr,
+    pub(crate) local_ip: Option<IpAddr>,
+    pub(crate) local_cid_len: usize,
+    pub(crate) local_cid_lifetime: Option<Duration>,
+    pub(crate) now: Instant,
+    pub(crate) version: u32,
+    pub(crate) allow_mtud: bool,
+    pub(crate) rng_seed: [u8; 32],
+    pub(crate) side_args: SideArgs,
+}
+
 /// Parameters to `Connection::new` specific to it being client-side or server-side
 pub(crate) enum SideArgs {
     Client {
@@ -3924,7 +3986,7 @@ pub enum ConnectionError {
     /// The local application closed the connection
     #[error("closed")]
     LocallyClosed,
-    /// The connection could not be created because not enough of the CID space is available
+    /// The connection could not be created or continued because no new CID could be allocated
     ///
     /// Try using longer connection IDs.
     #[error("CIDs exhausted")]

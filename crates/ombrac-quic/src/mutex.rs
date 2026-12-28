@@ -23,10 +23,15 @@ mod non_tracking {
         /// Acquires the lock for a certain purpose
         ///
         /// The purpose will be recorded in the list of last lock owners
-        pub(crate) fn lock(&self, _purpose: &'static str) -> MutexGuard<'_, T> {
-            MutexGuard {
-                guard: self.inner.lock().unwrap(),
-            }
+        pub(crate) fn lock(&self, purpose: &'static str) -> MutexGuard<'_, T> {
+            self.lock_for_drop(purpose).unwrap()
+        }
+
+        /// Acquires the lock for cleanup, skipping state left inconsistent by a panic
+        pub(crate) fn lock_for_drop(&self, _purpose: &'static str) -> Option<MutexGuard<'_, T>> {
+            Some(MutexGuard {
+                guard: self.inner.lock().ok()?,
+            })
         }
     }
 

@@ -18,6 +18,8 @@ pub(super) struct Recv {
     pub(super) assembler: Assembler,
     /// How far the peer may send beyond what was read. Grows with the rate at which data is read.
     pub(super) window: u64,
+    /// The application has set the window, so it stays as it is
+    pub(super) is_window_set: bool,
     /// When the current measurement of that rate began, and the bytes read until then
     measured: Option<(Instant, u64)>,
     sent_max_stream_data: u64,
@@ -26,25 +28,27 @@ pub(super) struct Recv {
 }
 
 impl Recv {
-    pub(super) fn new(initial_max_data: u64) -> Box<Self> {
+    pub(super) fn new(receive_window: u64) -> Box<Self> {
         Box::new(Self {
             state: RecvState::default(),
             assembler: Assembler::new(),
-            window: initial_max_data,
+            window: receive_window,
+            is_window_set: false,
             measured: None,
-            sent_max_stream_data: initial_max_data,
+            sent_max_stream_data: receive_window,
             end: 0,
             stopped: false,
         })
     }
 
     /// Reset to the initial state
-    pub(super) fn reinit(&mut self, initial_max_data: u64) {
+    pub(super) fn reinit(&mut self, receive_window: u64) {
         self.state = RecvState::default();
         self.assembler.reinit();
-        self.window = initial_max_data;
+        self.window = receive_window;
+        self.is_window_set = false;
         self.measured = None;
-        self.sent_max_stream_data = initial_max_data;
+        self.sent_max_stream_data = receive_window;
         self.end = 0;
         self.stopped = false;
     }
@@ -66,11 +70,16 @@ impl Recv {
             ));
         }
 
-        if let Some(final_offset) = self.final_offset()
-            && (end > final_offset || (frame.fin && end != final_offset))
-        {
-            debug!(end, final_offset, "final size error");
-            return Err(TransportError::FINAL_SIZE_ERROR(""));
+        if let Some(final_offset) = self.final_offset() {
+            if end > final_offset || (frame.fin && end != final_offset) {
+                debug!(end, final_offset, "final size error");
+                return Err(TransportError::FINAL_SIZE_ERROR(""));
+            }
+        } else if frame.fin && end < self.end {
+            debug!(end, received = self.end, "final size error");
+            return Err(TransportError::FINAL_SIZE_ERROR(
+                "lower than high water mark",
+            ));
         }
 
         let new_bytes = self.credit_consumed_by(end, received, max_data)?;
@@ -103,8 +112,11 @@ impl Recv {
 
         self.stopped = true;
         self.assembler.clear();
-        // Issue flow control credit for unread data
-        let read_credits = self.end - self.assembler.bytes_read();
+        // Issue flow control credit for unread data, unless a reset already did
+        let read_credits = match self.state {
+            RecvState::ResetRecvd { .. } => 0,
+            _ => self.end - self.assembler.bytes_read(),
+        };
         // This may send a spurious STOP_SENDING if we've already received all data, but it's a bit
         // fiddly to distinguish that from the case where we've received a FIN but are missing some
         // data that the peer might still be trying to retransmit, in which case a STOP_SENDING is
@@ -123,6 +135,9 @@ impl Recv {
         known: u64,
         limit: u64,
     ) -> Option<u64> {
+        if self.is_window_set {
+            return None;
+        }
         let read = self.assembler.bytes_read();
         let Some((start, read_before)) = self.measured else {
             self.measured = Some((now, read));
@@ -153,7 +168,8 @@ impl Recv {
     /// `false` the new window should only be transmitted if a previous transmission
     /// had failed.
     pub(super) fn max_stream_data(&self) -> (u64, ShouldTransmit) {
-        let max_stream_data = self.assembler.bytes_read() + self.window;
+        let max_stream_data =
+            (self.assembler.bytes_read() + self.window).max(self.sent_max_stream_data);
 
         // Only announce a window update if it's significant enough
         // to make it worthwhile sending a MAX_STREAM_DATA frame.
@@ -162,7 +178,7 @@ impl Recv {
         // also work - but it would need to be smaller than the window in order
         // to make sure the stream does not get stuck.
         let diff = max_stream_data - self.sent_max_stream_data;
-        let transmit = self.can_send_flow_control() && diff >= (self.window / 8);
+        let transmit = self.can_send_flow_control() && diff >= (self.window / 8).max(1);
         (max_stream_data, ShouldTransmit(transmit))
     }
 
@@ -175,6 +191,12 @@ impl Recv {
         if sent_value > self.sent_max_stream_data {
             self.sent_max_stream_data = sent_value;
         }
+    }
+
+    pub(super) fn set_window(&mut self, window: u64) -> ShouldTransmit {
+        self.window = window;
+        self.is_window_set = true;
+        self.max_stream_data().1
     }
 
     /// Whether the total amount of data that the peer will send on this stream is unknown
@@ -225,11 +247,11 @@ impl Recv {
                 "lower than high water mark",
             ));
         }
-        self.credit_consumed_by(final_offset.into(), received, max_data)?;
-
         if matches!(self.state, RecvState::ResetRecvd { .. }) {
             return Ok(false);
         }
+        self.credit_consumed_by(final_offset.into(), received, max_data)?;
+
         self.state = RecvState::ResetRecvd {
             size: final_offset.into(),
             error_code,
@@ -313,12 +335,11 @@ impl<'a> Chunks<'a> {
             Entry::Vacant(_) => return Err(ReadableError::ClosedStream),
         };
 
-        let recv = match get_or_insert_recv(streams.initial_stream_window)(entry.get_mut()).stopped
-        {
-            true => return Err(ReadableError::ClosedStream),
-            false => entry.remove().unwrap().into_inner(), // this can't fail due to the previous get_or_insert_with
-        };
-
+        let recv = get_or_insert_recv(streams.initial_stream_window)(entry.get_mut());
+        if recv.stopped {
+            return Err(ReadableError::ClosedStream);
+        }
+        let recv = entry.remove().unwrap().into_inner(); // initialized above
         Ok(Self {
             id,
             streams,
