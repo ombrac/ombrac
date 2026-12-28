@@ -2,7 +2,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::net::UdpSocket;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
@@ -14,6 +14,8 @@ use tokio::sync::watch;
 
 use super::error::{Error, Result};
 use super::route::{CidGenerator, CidKey, Route, RoutedSocket};
+use super::strangers::{Admission, Stranger, Strangers};
+use super::stream::Stream;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -155,6 +157,9 @@ impl Config {
 /// requests that do not wait for the answer of the server.
 const UNKNOWN_CLIENT_WINDOW: VarInt = VarInt::from_u32(1024 * 1024);
 
+/// How long a handshake may take. Clients give up after the same time.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How many sessions a server with 0-RTT remembers. A client gets two of them
 /// with every connection, and a session takes about 300 bytes.
 const ZERO_RTT_SESSIONS: usize = 8192;
@@ -181,6 +186,7 @@ pub struct Listener {
     route: Option<Route>,
     server_config: ombrac_quic::ServerConfig,
     endpoint_config: ombrac_quic::EndpointConfig,
+    strangers: Arc<Strangers>,
 }
 
 impl Listener {
@@ -202,6 +208,7 @@ impl Listener {
             Config::build_endpoint_config(&identity, sockets.len() as u8);
         // Sessions and tokens issued by one worker are valid for all.
         let server_config = config.build_server_config(identity)?;
+        let strangers = Strangers::new();
 
         let listener = |socket, route, generator: CidGenerator| {
             let mut endpoint_config = endpoint_config.clone();
@@ -211,6 +218,7 @@ impl Listener {
                 route,
                 server_config: server_config.clone(),
                 endpoint_config,
+                strangers: strangers.clone(),
             }
         };
 
@@ -252,7 +260,12 @@ impl Listener {
         let (sender, receiver) = async_channel::bounded(128);
         let (shutdown_sender, shutdown_receiver) = watch::channel(());
 
-        tokio::spawn(accept_loop(endpoint.clone(), sender, shutdown_receiver));
+        tokio::spawn(accept_loop(
+            endpoint.clone(),
+            self.strangers,
+            sender,
+            shutdown_receiver,
+        ));
 
         Ok(Server {
             endpoint,
@@ -295,7 +308,7 @@ fn bind_sockets(addr: SocketAddr, _count: usize) -> io::Result<Vec<UdpSocket>> {
 
 pub struct Server {
     endpoint: Arc<ombrac_quic::Endpoint>,
-    receiver: Receiver<ombrac_quic::Connection>,
+    receiver: Receiver<Connection>,
     shutdown_sender: watch::Sender<()>,
 }
 
@@ -317,7 +330,8 @@ const CLOSE_REASON: &[u8] = b"Server shutting down";
 
 async fn accept_loop(
     endpoint: Arc<ombrac_quic::Endpoint>,
-    sender: Sender<ombrac_quic::Connection>,
+    strangers: Arc<Strangers>,
+    sender: Sender<Connection>,
     mut shutdown_receiver: watch::Receiver<()>,
 ) {
     loop {
@@ -326,10 +340,32 @@ async fn accept_loop(
 
         tokio::select! {
             Some(incoming) = endpoint.accept() => {
+                let address = incoming.remote_address();
+                let stranger = match strangers.admit(address, incoming.remote_address_validated()) {
+                    Admission::Accept(stranger) => stranger,
+                    Admission::CheckAddress => {
+                        debug!("asking {address} to confirm its address");
+                        let _ = incoming.retry();
+                        continue;
+                    }
+                    Admission::Ignore => {
+                        debug!("ignoring {address}, too many clients have not authenticated yet");
+                        incoming.ignore();
+                        continue;
+                    }
+                };
                 tokio::spawn(async move {
-                    match establish(incoming).await {
+                    let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, establish(incoming));
+                    let result = handshake
+                        .await
+                        .unwrap_or(Err(ombrac_quic::ConnectionError::TimedOut));
+                    match result {
                         Ok(connection) => {
-                            debug!("accepted connection from {}", connection.remote_address());
+                            debug!("accepted connection from {address}");
+                            let connection = Connection {
+                                quic: connection,
+                                stranger: Mutex::new(Some(stranger)),
+                            };
                             if sender_clone.send(connection).await.is_err() {
                                 warn!("connection receiver is closed, stopping accept loop");
                             }
@@ -363,8 +399,66 @@ async fn establish(
     }
 }
 
+/// The connection of a client.
+///
+/// The number of clients that have not authenticated is limited. This is one of
+/// them until [`trust_peer`](crate::Connection::trust_peer) is called.
+pub struct Connection {
+    quic: ombrac_quic::Connection,
+    stranger: Mutex<Option<Stranger>>,
+}
+
+impl crate::Connection for Connection {
+    type Stream = Stream;
+
+    fn id(&self) -> usize {
+        crate::Connection::id(&self.quic)
+    }
+
+    fn close(&self, error_code: u32, reason: &[u8]) {
+        crate::Connection::close(&self.quic, error_code, reason);
+    }
+
+    fn remote_address(&self) -> io::Result<SocketAddr> {
+        crate::Connection::remote_address(&self.quic)
+    }
+
+    fn binding(&self) -> io::Result<[u8; 32]> {
+        crate::Connection::binding(&self.quic)
+    }
+
+    fn trust_peer(&self) {
+        crate::Connection::trust_peer(&self.quic);
+        let mut stranger = self.stranger.lock().unwrap_or_else(PoisonError::into_inner);
+        *stranger = None;
+    }
+
+    async fn open_bidirectional(&self) -> io::Result<Self::Stream> {
+        crate::Connection::open_bidirectional(&self.quic).await
+    }
+
+    async fn accept_bidirectional(&self) -> io::Result<Self::Stream> {
+        crate::Connection::accept_bidirectional(&self.quic).await
+    }
+
+    #[cfg(feature = "datagram")]
+    fn max_datagram_size(&self) -> Option<usize> {
+        crate::Connection::max_datagram_size(&self.quic)
+    }
+
+    #[cfg(feature = "datagram")]
+    async fn send_datagram(&self, data: bytes::Bytes) -> io::Result<()> {
+        crate::Connection::send_datagram(&self.quic, data).await
+    }
+
+    #[cfg(feature = "datagram")]
+    async fn read_datagram(&self) -> io::Result<bytes::Bytes> {
+        crate::Connection::read_datagram(&self.quic).await
+    }
+}
+
 impl crate::Acceptor for Server {
-    type Connection = ombrac_quic::Connection;
+    type Connection = Connection;
 
     async fn accept(&self) -> io::Result<Self::Connection> {
         match self.receiver.recv().await {

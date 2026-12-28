@@ -54,3 +54,6 @@ mod network;
 
 #[cfg(test)]
 mod small_mtu;
+
+#[cfg(test)]
+mod strangers;

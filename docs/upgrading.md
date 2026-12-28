@@ -6,6 +6,18 @@ If you installed the archive, repeat the [installation](./getting-started.md#1-i
 
 While Ombrac is below 1.0, a new minor version can change the behaviour. The changes that you may notice are listed here.
 
+## v0.10.0
+
+These are the changes since v0.9.0.
+
+**Update clients that use `tls` without `ca_cert`.** v0.9.0 and older trust a public CA, emSign ECC Root CA - G3, below which anybody can now make certificates ([RUSTSEC-2026-0381](https://rustsec.org/advisories/RUSTSEC-2026-0381.html)). Somebody who controls the network could answer in place of your server. They would not learn the secret, but could see requests that the client sends when it reconnects. Until you can update, set `ca_cert` to the certificate of the CA that your server uses.
+
+**Things that behave differently**
+
+- `max_connections` only counts clients that have authenticated. Before, anybody could take all connections without knowing the secret. The number of others is limited separately, and so is the memory they can take. See [Troubleshooting](./troubleshooting.md#the-client-runs-but-something-does-not-work) for the message in the log.
+
+**For developers.** The connections of `quic::server::Server` have a type of their own, `quic::server::Connection`, and `ClientConnectionProcessor::handle` takes the semaphore that limits connections.
+
 ## v0.9.0
 
 These are the changes since v0.8.0.

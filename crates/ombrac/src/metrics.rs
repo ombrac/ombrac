@@ -16,9 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Counters tracked across the lifetime of a server or client.
 #[derive(Debug, Default)]
 pub struct Counters {
-    /// Successful incoming connection acceptances (post-handshake).
+    /// Incoming connections of clients that have authenticated.
     pub connections_accepted: AtomicU64,
-    /// Incoming connections rejected (e.g. exceeded max-connections limit).
+    /// Clients that have authenticated, but exceeded the max-connections limit.
     pub connections_rejected: AtomicU64,
     /// Auth/handshake failures.
     pub connections_auth_failed: AtomicU64,

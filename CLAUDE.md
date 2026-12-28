@@ -95,6 +95,7 @@ The only current implementation is QUIC (`quic/` module) backed by `ombrac-quic`
 - `io.rs` — `relay()` passes data between a local connection and a tunnel stream, with half-close
 - `worker.rs` — `Worker`, a thread with its own single-threaded runtime. A connection and everything it relays stay on one worker, which is what makes a single connection fast: nothing waits for a lock or wakes another thread.
 - `quic/server.rs` — `Listener::bind` opens one `SO_REUSEPORT` socket per worker (Linux and Android)
+- `quic/strangers.rs` — limits the connections that have not authenticated. A connection counts until `trust_peer()` is called, and from 64 on, new clients get a Retry
 - `quic/route.rs` — connection IDs name their worker, so packets reach it after a client has changed its address
 
 ### `crates/ombrac-quic`

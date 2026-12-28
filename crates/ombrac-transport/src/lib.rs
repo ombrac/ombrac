@@ -96,7 +96,8 @@ pub trait Connection: Send + Sync + 'static {
 
     /// Lifts the limits for somebody who has just connected, and may be anybody.
     ///
-    /// To be called by a server when the client has authenticated.
+    /// To be called by a server when the client has authenticated. Before that,
+    /// the transport may limit how many of these connections there are.
     fn trust_peer(&self) {}
 
     /// Whether the server may still not accept what is sent now.

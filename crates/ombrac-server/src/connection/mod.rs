@@ -28,10 +28,6 @@ use ombrac_transport::{Acceptor, Connection};
 
 use crate::config::ConnectionConfig;
 
-/// How many clients at a time are told that there are too many connections.
-/// Beyond that, they are turned away without a reason.
-const MAX_REFUSALS: usize = 32;
-
 /// How long a client may take to receive why it was refused.
 const REFUSAL_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -61,20 +57,25 @@ impl<C: Connection> ClientConnectionProcessor<C> {
     /// Handles a new client connection from authentication through tunnel setup.
     ///
     /// This method:
-    /// 1. Performs the authentication
+    /// 1. Performs the authentication, and takes one of the `connections`
     /// 2. Notifies the authenticator that the connection is accepted
     /// 3. Sets up and runs tunnel loops for streams and datagrams
     pub async fn handle<A>(
         connection: C,
         authenticator: &A,
+        connections: Arc<Semaphore>,
         config: Arc<ConnectionConfig>,
         metrics: &Metrics,
     ) -> io::Result<()>
     where
         A: Authenticator<C>,
     {
-        let (auth_context, connection) =
-            Self::perform_authentication(connection, authenticator, &config, None).await?;
+        let (auth_context, connection, _permit) =
+            Self::perform_authentication(connection, authenticator, connections, &config).await?;
+        metrics
+            .counters()
+            .connections_accepted
+            .fetch_add(1, Ordering::Relaxed);
 
         let transport_connection = Arc::new(connection);
 
@@ -99,33 +100,23 @@ impl<C: Connection> ClientConnectionProcessor<C> {
         Ok(())
     }
 
-    /// Turns a client away. It is told why if it knows the secret.
-    async fn refuse<A>(
-        connection: C,
-        authenticator: &A,
-        config: &ConnectionConfig,
-        refusal: Refusal,
-    ) where
-        A: Authenticator<C>,
-    {
-        let _ =
-            Self::perform_authentication(connection, authenticator, config, Some(refusal)).await;
-    }
-
     /// Lets the client prove that it knows the secret, and does the same.
     ///
-    /// With a `refusal`, the client gets this as an answer in any case. The method
-    /// always fails then.
+    /// Only then does the client take one of the `connections`. Otherwise those
+    /// who do not know the secret could take all of them. If none is left, the
+    /// client is told so, and the error is [`QuotaExceeded`].
+    ///
+    /// [`QuotaExceeded`]: io::ErrorKind::QuotaExceeded
     async fn perform_authentication<A: Authenticator<C>>(
         connection: C,
         authenticator: &A,
+        connections: Arc<Semaphore>,
         config: &ConnectionConfig,
-        refusal: Option<Refusal>,
-    ) -> io::Result<(A::AuthContext, C)> {
+    ) -> io::Result<(A::AuthContext, C, OwnedSemaphorePermit)> {
         let auth_timeout = Duration::from_secs(config.auth_timeout_secs());
 
         // The client must open the control stream and send its hello before this
-        // deadline, otherwise an idle connection would hold a connection permit.
+        // deadline, otherwise idle connections would keep others from connecting.
         let hello_deadline = Instant::now() + auth_timeout;
 
         // Accept control stream
@@ -172,28 +163,37 @@ impl<C: Connection> ClientConnectionProcessor<C> {
             }
         };
 
-        let refusal = if version == PROTOCOL_VERSION {
-            refusal
+        let permit = if version != PROTOCOL_VERSION {
+            Err(Refusal::Version(PROTOCOL_VERSION))
         } else {
-            Some(Refusal::Version(PROTOCOL_VERSION))
+            let permit = connections.try_acquire_owned();
+            permit.map_err(|_| Refusal::TooManyConnections)
         };
-        if let Some(refusal) = refusal {
-            let error = io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                format!("told the client that {refusal}"),
-            );
-            let response = ServerAuthResponse::Err(refusal);
-            Self::send_auth_response(&mut control_frame, &response, auth_timeout).await?;
-            // The client closes the connection when it has got the answer. If this
-            // side was first, the answer might get lost.
-            let _ = tokio::time::timeout(REFUSAL_TIMEOUT, control_frame.next()).await;
-            return Err(error);
-        }
+        let permit = match permit {
+            Ok(permit) => permit,
+            Err(refusal) => {
+                let kind = match refusal {
+                    Refusal::TooManyConnections => io::ErrorKind::QuotaExceeded,
+                    _ => io::ErrorKind::ConnectionRefused,
+                };
+                let error = io::Error::new(kind, format!("told the client that {refusal}"));
+                let response = ServerAuthResponse::Err(refusal);
+                // The client closes the connection when it has got the answer. If
+                // this side was first, the answer might get lost.
+                if Self::send_auth_response(&mut control_frame, &response, auth_timeout)
+                    .await
+                    .is_ok()
+                {
+                    let _ = tokio::time::timeout(REFUSAL_TIMEOUT, control_frame.next()).await;
+                }
+                return Err(error);
+            }
+        };
 
         connection.trust_peer();
         let response = ServerAuthResponse::Ok { proof };
         Self::send_auth_response(&mut control_frame, &response, auth_timeout).await?;
-        Ok((auth_context, connection))
+        Ok((auth_context, connection, permit))
     }
 
     /// Reads and parses the hello message from the client.
@@ -357,7 +357,6 @@ pub struct ConnectionAcceptor<T, A> {
     acceptor: Arc<T>,
     authenticator: Arc<A>,
     connection_semaphore: Arc<Semaphore>,
-    refusals: Arc<Semaphore>,
     config: Arc<ConnectionConfig>,
     metrics: Metrics,
 }
@@ -393,7 +392,6 @@ impl<T: Acceptor, A: Authenticator<T::Connection> + 'static> ConnectionAcceptor<
             acceptor: Arc::new(acceptor),
             authenticator: Arc::new(authenticator),
             connection_semaphore: connections,
-            refusals: Arc::new(Semaphore::new(MAX_REFUSALS)),
             config,
             metrics,
         }
@@ -416,9 +414,9 @@ impl<T: Acceptor, A: Authenticator<T::Connection> + 'static> ConnectionAcceptor<
     ///
     /// This method will:
     /// 1. Accept new connections from the acceptor
-    /// 2. Acquire a semaphore permit to limit total concurrent connections
-    /// 3. Spawn a task to handle each connection
-    /// 4. Gracefully handle shutdown signals
+    /// 2. Spawn a task to handle each connection, which acquires a semaphore permit
+    ///    after authentication to limit total concurrent connections
+    /// 3. Gracefully handle shutdown signals
     pub async fn accept_loop(&self, mut shutdown_rx: broadcast::Receiver<()>) -> io::Result<()> {
         loop {
             tokio::select! {
@@ -430,7 +428,6 @@ impl<T: Acceptor, A: Authenticator<T::Connection> + 'static> ConnectionAcceptor<
                         accepted,
                         Arc::clone(&self.authenticator),
                         Arc::clone(&self.connection_semaphore),
-                        Arc::clone(&self.refusals),
                         Arc::clone(&self.config),
                         self.metrics.clone(),
                     );
@@ -441,72 +438,28 @@ impl<T: Acceptor, A: Authenticator<T::Connection> + 'static> ConnectionAcceptor<
         Ok(())
     }
 
-    /// Handles an incoming connection, either spawning a processor or rejecting it.
+    /// Spawns a processor for an incoming connection.
     fn handle_incoming_connection(
         result: io::Result<<T as Acceptor>::Connection>,
         authenticator: Arc<A>,
-        semaphore: Arc<Semaphore>,
-        refusals: Arc<Semaphore>,
+        connections: Arc<Semaphore>,
         config: Arc<ConnectionConfig>,
         metrics: Metrics,
     ) {
         match result {
-            Ok(connection) => match semaphore.try_acquire_owned() {
-                Ok(permit) => {
-                    metrics
-                        .counters()
-                        .connections_accepted
-                        .fetch_add(1, Ordering::Relaxed);
-                    spawn_in_current_span(Self::process_connection_with_permit(
-                        connection,
-                        authenticator,
-                        permit,
-                        config,
-                        metrics,
-                    ));
-                }
-                Err(_) => {
-                    metrics
-                        .counters()
-                        .connections_rejected
-                        .fetch_add(1, Ordering::Relaxed);
-                    warn!(
-                        "connection rejected: maximum concurrent connections ({}) reached",
-                        config.max_connections()
-                    );
-                    if let Ok(permit) = refusals.try_acquire_owned() {
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            ClientConnectionProcessor::refuse(
-                                connection,
-                                authenticator.as_ref(),
-                                &config,
-                                Refusal::TooManyConnections,
-                            )
-                            .await;
-                        });
-                    }
-                }
-            },
+            Ok(connection) => {
+                spawn_in_current_span(Self::process_connection(
+                    connection,
+                    authenticator,
+                    connections,
+                    config,
+                    metrics,
+                ));
+            }
             Err(err) => {
                 error!("failed to accept connection: {}", err);
             }
         }
-    }
-
-    /// Processes a connection with a semaphore permit.
-    ///
-    /// The permit is automatically released when the connection is closed.
-    async fn process_connection_with_permit(
-        connection: <T as Acceptor>::Connection,
-        authenticator: Arc<A>,
-        _permit: OwnedSemaphorePermit,
-        config: Arc<ConnectionConfig>,
-        metrics: Metrics,
-    ) {
-        // Permit is held for the lifetime of this function
-        Self::process_connection(connection, authenticator, config, metrics).await;
-        // Permit is automatically released when dropped
     }
 
     #[cfg_attr(feature = "tracing",
@@ -523,6 +476,7 @@ impl<T: Acceptor, A: Authenticator<T::Connection> + 'static> ConnectionAcceptor<
     async fn process_connection(
         connection: <T as Acceptor>::Connection,
         authenticator: Arc<A>,
+        connections: Arc<Semaphore>,
         config: Arc<ConnectionConfig>,
         metrics: Metrics,
     ) {
@@ -531,15 +485,22 @@ impl<T: Acceptor, A: Authenticator<T::Connection> + 'static> ConnectionAcceptor<
             tracing::Span::current().record("from", tracing::field::display(addr));
         }
 
-        let result =
-            ClientConnectionProcessor::handle(connection, authenticator.as_ref(), config, &metrics)
-                .await;
+        let result = ClientConnectionProcessor::handle(
+            connection,
+            authenticator.as_ref(),
+            connections,
+            config,
+            &metrics,
+        )
+        .await;
 
-        if result.is_err() {
-            metrics
-                .counters()
-                .connections_auth_failed
-                .fetch_add(1, Ordering::Relaxed);
+        if let Err(e) = &result {
+            let counters = metrics.counters();
+            let counter = match e.kind() {
+                io::ErrorKind::QuotaExceeded => &counters.connections_rejected,
+                _ => &counters.connections_auth_failed,
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
         }
 
         #[cfg(feature = "tracing")]
