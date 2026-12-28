@@ -5,6 +5,8 @@ pub mod connection;
 pub mod endpoint;
 pub mod service;
 
+#[cfg(all(feature = "binary", unix))]
+pub use ombrac::limits;
 #[cfg(feature = "binary")]
 pub use ombrac::logging;
 

@@ -47,6 +47,7 @@ binary = [
     "dep:mimalloc",
     "tracing",
     "datagram",
+    "ombrac/limits",
     "ombrac/logging",
     "endpoint-socks",
     "endpoint-http"

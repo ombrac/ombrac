@@ -19,6 +19,12 @@ fn main() {
     #[cfg(feature = "tracing")]
     ombrac_server::logging::init_for_binary(&config.logging);
 
+    #[cfg(unix)]
+    match ombrac_server::limits::raise_open_files() {
+        Ok(limit) => ombrac_macros::info!(limit, "open files and connections"),
+        Err(e) => ombrac_macros::warn!("can't raise the limit of open files: {e}"),
+    }
+
     // The server runs on threads of its own. This one only waits for a signal.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

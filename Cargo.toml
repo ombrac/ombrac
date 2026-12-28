@@ -58,6 +58,7 @@ clap = { version = "4", default-features = false }
 serde = { version = "1", default-features = false }
 serde_ignored = { version = "0.1" }
 serde_json = { version = "1" }
+libc = { version = "0.2", default-features = false }
 
 # quic
 fastbloom = { version = "0.17", default-features = false }
@@ -73,7 +74,8 @@ webpki-roots = { version = "1.0.10", default-features = false }
 rustls-pemfile = { version = "2", default-features = false }
 
 # allocator
-mimalloc = { version = "3.7", default-features = false }
+# With transparent huge pages, a server without clients takes three times the memory.
+mimalloc = { version = "3.7", default-features = false, features = ["no_thp"] }
 
 # logging
 tracing = { version = "0.1", default-features = false }

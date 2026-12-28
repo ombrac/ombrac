@@ -37,6 +37,7 @@ binary = [
     "dep:mimalloc",
     "tracing",
     "datagram",
+    "ombrac/limits",
     "ombrac/logging"
 ]
 
