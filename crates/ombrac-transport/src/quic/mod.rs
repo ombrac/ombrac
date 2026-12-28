@@ -95,8 +95,17 @@ where
     )
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TransportConfig(pub(crate) ombrac_quic::TransportConfig);
+
+impl Default for TransportConfig {
+    fn default() -> Self {
+        let mut config = ombrac_quic::TransportConfig::default();
+        // Nobody accepts them, so what a peer sends on them would only take memory.
+        config.max_concurrent_uni_streams(0u32.into());
+        Self(config)
+    }
+}
 
 impl TransportConfig {
     pub fn congestion(

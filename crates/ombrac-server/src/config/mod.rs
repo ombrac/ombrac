@@ -15,7 +15,7 @@ pub mod json;
 pub use ombrac::config::LoggingConfig;
 pub use ombrac::config::TlsMode;
 
-const DEFAULT_MAX_STREAMS: u64 = 1000;
+const DEFAULT_MAX_STREAMS: u64 = 4096;
 const DEFAULT_MAX_CONNECTIONS: usize = 10_000;
 const DEFAULT_AUTH_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_MAX_CONCURRENT_STREAMS: usize = 4096;
@@ -83,7 +83,7 @@ pub struct TransportConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep_alive: Option<u64>,
 
-    /// Maximum number of bidirectional streams that can be open simultaneously [default: 1000]
+    /// Maximum number of bidirectional streams that can be open simultaneously [default: 4096]
     #[arg(long, value_name = "NUM")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_streams: Option<u64>,
@@ -599,7 +599,7 @@ mod tests {
         assert!(cfg.zero_rtt());
         assert_eq!(cfg.idle_timeout(), 30000);
         assert_eq!(cfg.keep_alive(), 8000);
-        assert_eq!(cfg.max_streams(), 1000);
+        assert_eq!(cfg.max_streams(), 4096);
         assert_eq!(cfg.stream_receive_window(), 64 * 1024 * 1024);
         assert_eq!(cfg.send_window(), 64 * 1024 * 1024);
         assert_eq!(cfg.alpn_protocols(), vec![b"h3".to_vec()]);
