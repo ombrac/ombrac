@@ -70,7 +70,7 @@ ombrac-client / ombrac-server
         ↓
 ombrac-transport  (transport traits, workers, relaying)
         ↓
-ombrac-quic       (QUIC with rustls, a fork of quinn in its own repository)
+ombrac-quic       (QUIC with rustls, derived from quinn)
 
 ombrac            (protocol messages, codec, UDP reassembly — used by client and server)
 
@@ -97,17 +97,16 @@ The only current implementation is QUIC (`quic/` module) backed by `ombrac-quic`
 - `quic/server.rs` — `Listener::bind` opens one `SO_REUSEPORT` socket per worker (Linux and Android)
 - `quic/route.rs` — connection IDs name their worker, so packets reach it after a client has changed its address
 
-### `ombrac-quic`
+### `crates/ombrac-quic`
 
-The QUIC implementation, a fork of quinn and quinn-proto 0.11 as one crate. It lives in [ombrac/quinn](https://github.com/ombrac/quinn) on the branch `ombrac`, on top of quinn's own history, so that fixes from there can be merged. `MAINTAINING.md` in that repository says how it differs from quinn, how to merge and how to release.
+The QUIC implementation, derived from quinn and quinn-proto 0.11. `proto/` is the protocol without I/O, the rest is the async API on top. It differs from quinn mainly in these places:
 
-The root `Cargo.toml` names a commit and a version: builds here use the commit, published crates the version from crates.io. To change it:
+- `proto/congestion/bbr.rs` — own BBR that paces by the measured delivery rate. The simulator tests in the same file cover startup, shallow queues, changing rates and sharing
+- `proto/connection/pacing.rs` — paces at the rate of the congestion controller
+- `proto/connection/send_buffer.rs`, `assembler.rs` — no linear searches, and little memory after losses
+- `proto/connection/streams/recv.rs` — receive windows grow while the path needs it
 
-1. Open a pull request in ombrac/quinn. To try a local checkout here, build with `--config 'patch."https://github.com/ombrac/quinn".ombrac-quic.path="../quinn/quinn"'`
-2. After it is merged, set `rev` to the merged commit, and `version` if it has changed
-3. Before a release of ombrac, that version must be on crates.io with the same code. The job `dry-publish` fails until it is there
-
-Changes there affect throughput easily. Compare before and after with `benches/tunnel/run.py`.
+Changes here affect throughput easily. Compare before and after with `benches/tunnel/run.py`.
 
 ### `crates/ombrac-client`
 

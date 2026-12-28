@@ -315,6 +315,10 @@ jobs:
         working-directory: crates/ombrac-macros
         run: cargo publish
 
+      - name: Publish ombrac-quic
+        working-directory: crates/ombrac-quic
+        run: cargo publish
+
       - name: Publish ombrac-transport
         working-directory: crates/ombrac-transport
         run: cargo publish
