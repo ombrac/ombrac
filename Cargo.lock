@@ -631,7 +631,7 @@ dependencies = [
  "curl-sys",
  "libc",
  "schannel",
- "socket2 0.6.5",
+ "socket2 0.6.7",
  "windows-sys 0.59.0",
 ]
 
@@ -1343,9 +1343,9 @@ checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
 
 [[package]]
 name = "libc"
-version = "0.2.186"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libloading"
@@ -1655,7 +1655,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "slab",
- "socket2 0.6.5",
+ "socket2 0.6.7",
  "thiserror",
  "tinyvec",
  "tokio",
@@ -1700,7 +1700,7 @@ dependencies = [
  "rustls",
  "rustls-pemfile",
  "serde",
- "socket2 0.6.5",
+ "socket2 0.6.7",
  "thiserror",
  "tokio",
  "tokio-util",
@@ -2283,12 +2283,12 @@ dependencies = [
 
 [[package]]
 name = "socket2"
-version = "0.6.5"
+version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
+checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
- "windows-sys 0.61.1",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -2522,7 +2522,7 @@ dependencies = [
  "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
- "socket2 0.6.5",
+ "socket2 0.6.7",
  "tokio-macros",
  "windows-sys 0.61.1",
 ]
