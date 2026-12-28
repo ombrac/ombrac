@@ -12,6 +12,11 @@ readme = "../../README.md"
 [features]
 default = []
 
+# Configuration of the client and the server
+config = ["dep:clap", "dep:serde_ignored", "dep:serde_json"]
+# Logs of the binaries
+logging = ["config", "dep:tracing-appender", "dep:tracing-subscriber"]
+
 [dependencies]
 blake3 = { workspace = true }
 bytes = { workspace = true }
@@ -20,6 +25,12 @@ tokio-util = { workspace = true, features = ["codec", "io"] }
 serde = { workspace = true, features = ["derive"] }
 bincode = { workspace = true, features = ["alloc", "serde"] }
 moka = { workspace = true, features = ["future"] }
+
+clap = { workspace = true, features = ["std", "derive"], optional = true }
+serde_ignored = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tracing-appender = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, features = ["ansi", "env-filter", "registry"], optional = true }
 
 [lints]
 workspace = true

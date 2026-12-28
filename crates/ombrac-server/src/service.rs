@@ -36,17 +36,6 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-macro_rules! require_config {
-    ($config_opt:expr, $field_name:expr) => {
-        $config_opt.ok_or_else(|| {
-            Error::Config(format!(
-                "'{}' is required but was not provided",
-                $field_name
-            ))
-        })
-    };
-}
-
 /// OmbracServer provides a simple, easy-to-use API for starting and managing
 /// the ombrac server using QUIC transport.
 ///
@@ -268,6 +257,12 @@ impl OmbracServer {
     }
 }
 
+fn required<T: Clone>(value: &Option<T>, field: &str) -> Result<T> {
+    value
+        .clone()
+        .ok_or_else(|| Error::Config(format!("'{field}' is required but was not provided")))
+}
+
 fn quic_config(config: &ServiceConfig) -> Result<QuicConfig> {
     let transport_cfg = &config.transport;
     let mut quic_config = QuicConfig::new();
@@ -277,21 +272,19 @@ fn quic_config(config: &ServiceConfig) -> Result<QuicConfig> {
 
     match transport_cfg.tls_mode() {
         TlsMode::Tls => {
-            let cert_path = require_config!(transport_cfg.tls_cert.clone(), "transport.tls_cert")?;
-            let key_path = require_config!(transport_cfg.tls_key.clone(), "transport.tls_key")?;
-            quic_config.tls_cert_key_paths = Some((cert_path, key_path));
+            quic_config.tls_cert_key_paths = Some((
+                required(&transport_cfg.tls_cert, "transport.tls_cert")?,
+                required(&transport_cfg.tls_key, "transport.tls_key")?,
+            ));
         }
         TlsMode::MTls => {
-            let cert_path = require_config!(
-                transport_cfg.tls_cert.clone(),
-                "transport.tls_cert for mTLS"
-            )?;
-            let key_path =
-                require_config!(transport_cfg.tls_key.clone(), "transport.tls_key for mTLS")?;
-            quic_config.tls_cert_key_paths = Some((cert_path, key_path));
-            quic_config.root_ca_path = Some(require_config!(
-                transport_cfg.ca_cert.clone(),
-                "transport.ca_cert for mTLS"
+            quic_config.tls_cert_key_paths = Some((
+                required(&transport_cfg.tls_cert, "transport.tls_cert for mTLS")?,
+                required(&transport_cfg.tls_key, "transport.tls_key for mTLS")?,
+            ));
+            quic_config.root_ca_path = Some(required(
+                &transport_cfg.ca_cert,
+                "transport.ca_cert for mTLS",
             )?);
         }
         TlsMode::Insecure => {
@@ -306,30 +299,16 @@ fn quic_config(config: &ServiceConfig) -> Result<QuicConfig> {
     }
 
     let mut transport_config = QuicTransportConfig::default();
-    let map_transport_err = |e: QuicError| Error::Quic(e);
     transport_config
-        .max_idle_timeout(Duration::from_millis(transport_cfg.idle_timeout()))
-        .map_err(map_transport_err)?;
-    transport_config
-        .keep_alive_period(Duration::from_millis(transport_cfg.keep_alive()))
-        .map_err(map_transport_err)?;
-    transport_config
-        .max_open_bidirectional_streams(transport_cfg.max_streams())
-        .map_err(map_transport_err)?;
-    transport_config
-        .stream_receive_window(transport_cfg.stream_receive_window())
-        .map_err(map_transport_err)?;
+        .max_idle_timeout(Duration::from_millis(transport_cfg.idle_timeout()))?
+        .keep_alive_period(Duration::from_millis(transport_cfg.keep_alive()))?
+        .max_open_bidirectional_streams(transport_cfg.max_streams())?
+        .stream_receive_window(transport_cfg.stream_receive_window())?
+        .send_window(transport_cfg.send_window())?
+        .congestion(transport_cfg.congestion(), transport_cfg.cwnd_init)?;
     if let Some(window) = transport_cfg.receive_window {
-        transport_config
-            .receive_window(window)
-            .map_err(map_transport_err)?;
+        transport_config.receive_window(window)?;
     }
-    transport_config
-        .send_window(transport_cfg.send_window())
-        .map_err(map_transport_err)?;
-    transport_config
-        .congestion(transport_cfg.congestion(), transport_cfg.cwnd_init)
-        .map_err(map_transport_err)?;
     quic_config.transport_config(transport_config);
 
     Ok(quic_config)

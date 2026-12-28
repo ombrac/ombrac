@@ -1,5 +1,6 @@
 use std::error::Error;
 
+use ombrac::config;
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "tracing")]
@@ -54,25 +55,12 @@ impl JsonConfig {
     ///
     /// A `JsonConfig` instance, or an error if the file doesn't exist or parsing fails
     pub fn from_file(config_path: &std::path::Path) -> Result<Self, Box<dyn Error>> {
-        Self::from_json_str(&read_file(config_path)?)
+        Self::from_json_str(&config::read_file(config_path)?)
     }
-}
-
-pub(crate) fn read_file(path: &std::path::Path) -> Result<String, Box<dyn Error>> {
-    if !path.exists() {
-        return Err(format!("configuration file not found: {}", path.display()).into());
-    }
-    Ok(std::fs::read_to_string(path)?)
 }
 
 /// Fields of a configuration that nothing reads, such as misspelt ones, or
 /// those of features that this build does not have.
 pub fn unknown_fields(json_str: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut deserializer = serde_json::Deserializer::from_str(json_str);
-    let _: Result<JsonConfig, _> = serde_ignored::deserialize(&mut deserializer, |path| {
-        // Optional parts of the configuration show up as question marks.
-        fields.push(path.to_string().replace(".?", ""));
-    });
-    fields
+    config::unknown_fields::<JsonConfig>(json_str)
 }

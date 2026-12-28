@@ -1,5 +1,6 @@
 use std::io;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -346,35 +347,27 @@ async fn quic_client_from_config(config: &ServiceConfig) -> io::Result<QuicClien
 
     quic_config.enable_zero_rtt = transport_cfg.zero_rtt.unwrap_or(true);
     if let Some(protocols) = &transport_cfg.alpn_protocols {
-        quic_config.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
+        quic_config.alpn_protocols = protocols.clone();
     }
 
-    match transport_cfg.tls_mode.unwrap_or(TlsMode::Tls) {
+    match transport_cfg.tls_mode.unwrap_or_default() {
         TlsMode::Tls => {
-            if let Some(ca) = &transport_cfg.ca_cert {
-                quic_config.root_ca_path = Some(ca.to_path_buf());
-            }
+            quic_config.root_ca_path = transport_cfg.ca_cert.clone();
         }
         TlsMode::MTls => {
-            quic_config.root_ca_path = Some(transport_cfg.ca_cert.clone().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "ca cert is required for mutual tls mode",
-                )
-            })?);
-            let client_cert = transport_cfg.client_cert.clone().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "client cert is required for mutual tls mode",
-                )
-            })?;
-            let client_key = transport_cfg.client_key.clone().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "client key is required for mutual tls mode",
-                )
-            })?;
-            quic_config.client_cert_key_paths = Some((client_cert, client_key));
+            let required = |path: &Option<PathBuf>, name: &str| {
+                path.clone().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{name} is required for mutual tls mode"),
+                    )
+                })
+            };
+            quic_config.root_ca_path = Some(required(&transport_cfg.ca_cert, "ca cert")?);
+            quic_config.client_cert_key_paths = Some((
+                required(&transport_cfg.client_cert, "client cert")?,
+                required(&transport_cfg.client_key, "client key")?,
+            ));
         }
         TlsMode::Insecure => {
             warn!("================================================================");

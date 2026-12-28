@@ -1,8 +1,9 @@
 pub mod config;
 pub mod connection;
-#[cfg(feature = "binary")]
-pub mod logging;
 pub mod service;
+
+#[cfg(feature = "binary")]
+pub use ombrac::logging;
 
 // Re-export commonly used types for convenience
 pub use config::{ConnectionConfig, ServiceConfig, TransportConfig};
