@@ -18,6 +18,7 @@ pub(crate) struct Network {
     /// Shows clients to the server under another IP address. Only Linux has one.
     pub(crate) moved: AtomicBool,
     /// How often the server has asked a client to prove its address.
+    /// The first message takes two packets, and it may answer to each of them.
     pub(crate) retries: AtomicUsize,
     /// What clients have sent.
     pub(crate) recorded: Mutex<Vec<Vec<u8>>>,

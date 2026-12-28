@@ -68,7 +68,7 @@ async fn a_flood_of_handshakes_does_not_keep_clients_out() {
 
     let _flood = flood(server_addr, &pki).await;
     echo(&connect(addr, &pki).await, &target).await;
-    assert_eq!(network.retries.load(Ordering::Relaxed), 1);
+    assert_ne!(network.retries.load(Ordering::Relaxed), 0);
     kill(server).await;
 }
 
@@ -95,7 +95,7 @@ async fn early_requests_survive_the_check_of_the_address() {
     let _flood = flood(server_addr, &pki).await;
     network.moved.store(true, Ordering::Relaxed);
     echo(&client, &target).await;
-    assert_eq!(network.retries.load(Ordering::Relaxed), 1);
+    assert_ne!(network.retries.load(Ordering::Relaxed), 0);
     assert_eq!(client.metrics().snapshot().reconnect_attempts, 1);
     kill(server).await;
 }
