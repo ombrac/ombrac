@@ -55,6 +55,9 @@ The destination is `127.0.0.1` or another address that means the server itself, 
 **`connection lost, attempting to reconnect`**
 The server was restarted or the network has changed. The client connects again when it is needed, see [Reconnecting](./configuration.md#reconnecting).
 
+**`many clients connect without authenticating, so new ones may take longer`**
+Somebody floods the server with connections, or many clients have come back at once after a restart. At most 1024 connections may wait for authentication, and one address can only have half of them. When there are more than 64, new clients first have to show that their address is real, which takes one more round trip. Clients that are connected already stay connected.
+
 ## It is slow
 
 - **`the system limits the udp receive buffer`** in a log: allow a larger one, see [Receive buffer](./deployment.md#receive-buffer).

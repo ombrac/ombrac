@@ -164,7 +164,7 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
 
 | Field | Type | Description | Default |
 |-------|------|-------------|---------|
-| `max_connections` | integer | Maximum number of concurrent connections | `10000` |
+| `max_connections` | integer | Maximum number of concurrent connections. Only those of clients that know the secret count | `10000` |
 | `auth_timeout_secs` | integer | Seconds to wait for client authentication | `10` |
 | `max_concurrent_streams` | integer | TCP connections that one client is served at once, further ones wait. `transport.max_streams` applies first, so this only matters when it is lower | `4096` |
 | `max_concurrent_datagrams` | integer | UDP packets of one client that may wait at once, for example for DNS | `4096` |

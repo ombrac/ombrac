@@ -56,6 +56,9 @@ mod network;
 mod small_mtu;
 
 #[cfg(test)]
+mod strangers;
+
+#[cfg(test)]
 mod loopback;
 
 /// A server whose clients may reach its loopback addresses, because that is

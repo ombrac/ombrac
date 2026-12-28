@@ -134,6 +134,27 @@ async fn a_client_too_many_is_told_so() {
     assert!(error.to_string().contains("same secret"), "{error}");
 }
 
+/// Otherwise anybody could keep the clients out.
+#[tokio::test(start_paused = true)]
+async fn who_has_not_authenticated_takes_no_connection() {
+    let (initiator, _shutdown) = serve(ConnectionConfig {
+        max_connections: Some(1),
+        ..Default::default()
+    });
+    let initiator = Arc::new(initiator);
+    let mut strangers = Vec::new();
+    for _ in 0..3 {
+        strangers.push(initiator.connect().await.unwrap());
+    }
+    let wrong = strangers[0].binding().unwrap();
+    assert_eq!(
+        answer_to(&strangers[0], PROTOCOL_VERSION, wrong).await,
+        None
+    );
+
+    Client::new(initiator, SECRET, None).await.unwrap();
+}
+
 /// A client that connects but never opens the authentication stream must be
 /// disconnected once the authentication timeout elapses.
 #[tokio::test(start_paused = true)]
@@ -195,7 +216,7 @@ async fn nobody_can_get_in_between() {
         server.write_u32(hello.len() as u32).await.unwrap();
         server.write_all(&hello).await.unwrap();
         read_message(&mut server).await.unwrap_err();
-        from_client.close(0u32.into(), b"");
+        from_client.close(0, b"");
 
         // And what the attacker can answer does not convince the client.
         let from_client = attacker.accept().await.unwrap();
