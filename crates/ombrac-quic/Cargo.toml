@@ -24,7 +24,7 @@ thiserror = { workspace = true }
 tinyvec = { workspace = true, features = ["alloc"] }
 tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
 tracing = { workspace = true, features = ["std"] }
-udp = { package = "quinn-udp", version = "0.5", default-features = false, features = ["tracing"] }
+udp = { package = "quinn-udp", version = "0.5.16", default-features = false, features = ["tracing"] }
 
 [dev-dependencies]
 anyhow = "1"
