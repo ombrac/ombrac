@@ -19,9 +19,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 
+use crate::local_acceptor;
 use ombrac::protocol::{Address, Secret};
 use ombrac_client::client::Client as TunnelClient;
-use ombrac_server::connection::ConnectionAcceptor;
 use ombrac_transport::quic::Connection as QuicConnection;
 use ombrac_transport::quic::client::{Client as QuicClient, Config as QuicClientCfg};
 use ombrac_transport::quic::server::{Config as QuicServerCfg, Server as QuicServer};
@@ -160,7 +160,7 @@ async fn spawn_server(
     let quic_server = QuicServer::new(server_udp, server_cfg).await.unwrap();
     let (shutdown_tx, shutdown_rx) = broadcast::channel::<()>(1);
     tokio::spawn(async move {
-        let acceptor = ConnectionAcceptor::new(quic_server, secret);
+        let acceptor = local_acceptor(quic_server, secret);
         let _ = acceptor.accept_loop(shutdown_rx).await;
     });
     tokio::time::sleep(Duration::from_millis(50)).await;

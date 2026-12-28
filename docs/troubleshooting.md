@@ -49,6 +49,9 @@ Another program uses the port. The client goes on without this proxy.
 **A website does not load, and curl says `Connection reset by peer` or `Empty reply from server`**
 The server could not reach the destination. The client logs why, such as `Connection refused` or `dns resolution failed`. With [fast open](./configuration.md#fast-open) an application is told too late for a proper error. To see one, set `endpoint.fast_open` to `false`.
 
+**`the server does not let clients reach its loopback addresses`**
+The destination is `127.0.0.1` or another address that means the server itself, or a domain that points there. To allow it, see [Access to the server itself](./configuration.md#access-to-the-server-itself).
+
 **`connection lost, attempting to reconnect`**
 The server was restarted or the network has changed. The client connects again when it is needed, see [Reconnecting](./configuration.md#reconnecting).
 

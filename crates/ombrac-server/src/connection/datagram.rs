@@ -19,6 +19,7 @@ use ombrac::reassembly::UdpReassembler;
 use ombrac_macros::{info, warn};
 use ombrac_transport::Connection;
 
+use crate::connection::filter::AddressFilter;
 use crate::connection::{dns, spawn_in_current_span};
 
 // --- Resource Limits ---
@@ -46,6 +47,7 @@ pub(crate) struct DatagramTunnel<C: Connection> {
     reassembler: Arc<UdpReassembler>,
     semaphore: Arc<Semaphore>,
     metrics: Metrics,
+    filter: AddressFilter,
 }
 
 pub(crate) struct DatagramSession {
@@ -102,6 +104,7 @@ impl<C: Connection> DatagramTunnel<C> {
         shutdown: CancellationToken,
         metrics: Metrics,
         max_concurrent_handlers: usize,
+        filter: AddressFilter,
     ) -> Self {
         Self {
             connection,
@@ -111,6 +114,7 @@ impl<C: Connection> DatagramTunnel<C> {
             reassembler: Arc::new(UdpReassembler::default()),
             semaphore: Arc::new(Semaphore::new(max_concurrent_handlers)),
             metrics,
+            filter,
         }
     }
 
@@ -216,6 +220,7 @@ impl<C: Connection> DatagramTunnel<C> {
         // keeps them in order and costs no task for each of them.
         if let Some(session) = self.sessions.get(&session_id).await
             && let Some(dest) = cached_addr(&self.dns_cache, &address).await
+            && self.filter.allows(&dest)
             && let Some(SessionSocket { socket, .. }) = session.socket_for(dest).get()
         {
             session.count_upstream(&data);
@@ -240,11 +245,11 @@ impl<C: Connection> DatagramTunnel<C> {
         // does not hold up the packets of other sessions.
         let tunnel = Arc::clone(self);
         self.spawn_limited(async move {
-            let dest = match lookup_host(&tunnel.dns_cache, &address).await {
+            let dest = match lookup_host(&tunnel.dns_cache, tunnel.filter, &address).await {
                 Ok(dest) => dest,
                 Err(err) => {
-                    warn!("failed to resolve DNS for {address}: {err}");
-                    return; // Drop packet on error
+                    warn!("dropped udp packet to {address}: {err}");
+                    return;
                 }
             };
             let session = tunnel.get_or_create_session(session_id, &address).await;
@@ -433,30 +438,34 @@ async fn cached_addr(dns_cache: &Cache<Bytes, IpAddr>, address: &Address) -> Opt
     }
 }
 
+/// Finds out where to send packets for `address`.
+///
+/// # Errors
+///
+/// Returns an error if DNS resolution fails, or clients may not reach the address.
 async fn lookup_host(
     dns_cache: &Cache<Bytes, IpAddr>,
+    filter: AddressFilter,
     address: &Address,
 ) -> io::Result<SocketAddr> {
-    // Try to get from cache first (fast path)
-    if let Some(addr) = cached_addr(dns_cache, address).await {
-        return Ok(addr);
+    let (domain, port) = match address {
+        Address::SocketV4(addr) => return filter.check(SocketAddr::V4(*addr)),
+        Address::SocketV6(addr) => return filter.check(SocketAddr::V6(*addr)),
+        Address::Domain(domain, port) => (domain, *port),
+    };
+
+    // The cache only has addresses that clients may reach.
+    if let Some(ip) = dns_cache.get(domain).await {
+        return Ok(SocketAddr::new(ip, port));
     }
 
-    match address {
-        Address::SocketV4(addr) => Ok(SocketAddr::V4(*addr)),
-        Address::SocketV6(addr) => Ok(SocketAddr::V6(*addr)),
-        Address::Domain(domain, port) => {
-            let port = *port;
+    // Use shared DNS resolver for DNS resolution. The result is never empty.
+    let addr = filter.apply(dns::resolve_all(domain, port).await?)?[0];
 
-            // Use shared DNS resolver for DNS resolution
-            let addr = dns::resolve_domain(domain, port).await?;
-
-            // Cache only the IP: the port belongs to the packet, not the domain.
-            // Note: There's a race condition here where multiple tasks might resolve
-            // the same domain concurrently, but that's acceptable - we'll just cache
-            // the first successful result, and subsequent lookups will use the cache.
-            dns_cache.insert(domain.clone(), addr.ip()).await;
-            Ok(addr)
-        }
-    }
+    // Cache only the IP: the port belongs to the packet, not the domain.
+    // Note: There's a race condition here where multiple tasks might resolve
+    // the same domain concurrently, but that's acceptable - we'll just cache
+    // the first successful result, and subsequent lookups will use the cache.
+    dns_cache.insert(domain.clone(), addr.ip()).await;
+    Ok(addr)
 }

@@ -20,6 +20,7 @@ const DEFAULT_MAX_CONNECTIONS: usize = 10_000;
 const DEFAULT_AUTH_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_MAX_CONCURRENT_STREAMS: usize = 4096;
 const DEFAULT_MAX_CONCURRENT_DATAGRAMS: usize = 4096;
+const DEFAULT_ALLOW_LOOPBACK: bool = false;
 
 /// Transport configuration for QUIC connections. Read from the configuration
 /// file and the command line.
@@ -211,25 +212,37 @@ impl Default for TransportConfig {
     }
 }
 
-/// Connection-level configuration for managing connection lifecycle and resource limits
-#[derive(Deserialize, Serialize, Debug, Clone)]
+/// Connection-level configuration for managing connection lifecycle and resource limits.
+/// Read from the configuration file, and in part from the command line.
+#[derive(clap::Args, Deserialize, Serialize, Debug, Clone)]
+#[command(next_help_heading = "Connection")]
 #[serde(rename_all = "snake_case")]
 pub struct ConnectionConfig {
     /// Maximum number of concurrent connections [default: 10000]
+    #[arg(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_connections: Option<usize>,
 
     /// Authentication timeout in seconds [default: 10]
+    #[arg(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_timeout_secs: Option<u64>,
 
     /// Maximum concurrent stream connections per client connection [default: 4096]
+    #[arg(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_concurrent_streams: Option<usize>,
 
     /// Maximum concurrent datagram handlers per client connection [default: 4096]
+    #[arg(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_concurrent_datagrams: Option<usize>,
+
+    /// Let clients reach the loopback addresses of the server, and with them
+    /// services that are not open to the network [default: false]
+    #[arg(long, value_name = "BOOL")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_loopback: Option<bool>,
 }
 
 impl ConnectionConfig {
@@ -242,6 +255,7 @@ impl ConnectionConfig {
             max_concurrent_datagrams: self
                 .max_concurrent_datagrams
                 .or(base.max_concurrent_datagrams),
+            allow_loopback: self.allow_loopback.or(base.allow_loopback),
         }
     }
 
@@ -266,6 +280,11 @@ impl ConnectionConfig {
         self.max_concurrent_datagrams
             .unwrap_or(DEFAULT_MAX_CONCURRENT_DATAGRAMS)
     }
+
+    /// Get whether clients may reach loopback addresses, with default
+    pub fn allow_loopback(&self) -> bool {
+        self.allow_loopback.unwrap_or(DEFAULT_ALLOW_LOOPBACK)
+    }
 }
 
 impl Default for ConnectionConfig {
@@ -275,6 +294,7 @@ impl Default for ConnectionConfig {
             auth_timeout_secs: Some(DEFAULT_AUTH_TIMEOUT_SECS),
             max_concurrent_streams: Some(DEFAULT_MAX_CONCURRENT_STREAMS),
             max_concurrent_datagrams: Some(DEFAULT_MAX_CONCURRENT_DATAGRAMS),
+            allow_loopback: Some(DEFAULT_ALLOW_LOOPBACK),
         }
     }
 }
@@ -337,7 +357,7 @@ impl ConfigBuilder {
             secret: cli.secret.or(self.secret),
             listen: cli.listen.or(self.listen),
             transport: cli.transport.or(self.transport),
-            connection: self.connection,
+            connection: cli.connection.or(self.connection),
             #[cfg(feature = "tracing")]
             logging: cli.logging.or(self.logging),
         }
@@ -514,7 +534,11 @@ mod tests {
                 keep_alive: Some(2222),
                 ..Default::default()
             }),
-            connection: None,
+            connection: Some(ConnectionConfig {
+                max_connections: Some(5),
+                allow_loopback: Some(false),
+                ..Default::default()
+            }),
             #[cfg(feature = "tracing")]
             logging: None,
         };
@@ -527,6 +551,13 @@ mod tests {
                 keep_alive: None,          // JSON wins
                 ..Default::default()
             },
+            connection: ConnectionConfig {
+                max_connections: None,          // JSON wins
+                auth_timeout_secs: None,        // the default stays
+                max_concurrent_streams: None,   // the default stays
+                max_concurrent_datagrams: None, // the default stays
+                allow_loopback: Some(true),     // CLI wins
+            },
             #[cfg(feature = "tracing")]
             logging: LoggingConfig::default(),
         };
@@ -537,6 +568,8 @@ mod tests {
             .build()
             .unwrap();
 
+        assert_eq!(cfg.connection.max_connections, Some(5));
+        assert!(cfg.connection.allow_loopback());
         assert_eq!(cfg.secret, "from_json");
         assert_eq!(cfg.listen.to_string(), "127.0.0.1:6666");
         assert_eq!(cfg.transport.idle_timeout, Some(99999));
@@ -579,11 +612,13 @@ mod tests {
             auth_timeout_secs: None,
             max_concurrent_streams: None,
             max_concurrent_datagrams: None,
+            allow_loopback: None,
         };
         assert_eq!(cfg.max_connections(), 10000);
         assert_eq!(cfg.auth_timeout_secs(), 10);
         assert_eq!(cfg.max_concurrent_streams(), 4096);
         assert_eq!(cfg.max_concurrent_datagrams(), 4096);
+        assert!(!cfg.allow_loopback());
     }
 
     #[test]

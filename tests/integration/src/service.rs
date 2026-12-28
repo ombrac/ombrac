@@ -6,9 +6,9 @@ mod tests {
     use tests_support::mock_transport::{MockConnection, MockInitiator, mock_transport_pair};
     use tokio::sync::broadcast;
 
+    use crate::local_acceptor;
     use ombrac::protocol::{Address, Secret};
     use ombrac_client::client::Client;
-    use ombrac_server::connection::ConnectionAcceptor;
 
     fn random_secret() -> Secret {
         use rand::Rng;
@@ -28,7 +28,7 @@ mod tests {
 
         let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
         tokio::spawn(async move {
-            let acceptor = ConnectionAcceptor::new(acceptor, secret);
+            let acceptor = local_acceptor(acceptor, secret);
             acceptor.accept_loop(shutdown_rx).await.unwrap();
         });
 
@@ -111,7 +111,7 @@ mod tests {
 
         let (_shutdown_tx, shutdown_rx) = broadcast::channel(1);
         tokio::spawn(async move {
-            let acceptor = ConnectionAcceptor::new(acceptor, server_secret);
+            let acceptor = local_acceptor(acceptor, server_secret);
             let _ = acceptor.accept_loop(shutdown_rx).await;
         });
 
@@ -134,7 +134,7 @@ mod tests {
 
         let (_shutdown_tx, shutdown_rx) = broadcast::channel(1);
         tokio::spawn(async move {
-            let acceptor = ConnectionAcceptor::new(acceptor, secret);
+            let acceptor = local_acceptor(acceptor, secret);
             let _ = acceptor.accept_loop(shutdown_rx).await;
         });
 

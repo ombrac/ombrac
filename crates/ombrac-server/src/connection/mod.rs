@@ -1,6 +1,7 @@
 #[cfg(feature = "datagram")]
 mod datagram;
 mod dns;
+mod filter;
 mod stream;
 
 use std::future::Future;
@@ -27,6 +28,7 @@ use ombrac_macros::{debug, error, warn};
 use ombrac_transport::{Acceptor, Connection};
 
 use crate::config::ConnectionConfig;
+use crate::connection::filter::AddressFilter;
 
 /// How long a client may take to receive why it was refused.
 const REFUSAL_TIMEOUT: Duration = Duration::from_secs(3);
@@ -310,6 +312,7 @@ impl<C: Connection> ClientConnectionProcessor<C> {
             shutdown,
             self.metrics.clone(),
             self.config.max_concurrent_streams(),
+            AddressFilter::new(&self.config),
         );
         spawn_in_current_span(tunnel.accept_loop())
     }
@@ -325,6 +328,7 @@ impl<C: Connection> ClientConnectionProcessor<C> {
             shutdown,
             self.metrics.clone(),
             self.config.max_concurrent_datagrams(),
+            AddressFilter::new(&self.config),
         );
         spawn_in_current_span(tunnel.accept_loop())
     }

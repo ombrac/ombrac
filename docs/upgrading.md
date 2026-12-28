@@ -10,6 +10,10 @@ While Ombrac is below 1.0, a new minor version can change the behaviour. The cha
 
 These are the changes since v0.9.0.
 
+Clients and servers of v0.9.0 and v0.10.0 work together, so you can update them one after the other. Configuration files stay valid.
+
+**Clients can't reach the loopback addresses of the server any more.** Before, everybody who knew the secret could connect to services that only listen on `127.0.0.1` or `::1` of the server. If you use `127.0.0.1` of the server through the tunnel, for example for SSH, a database or a DNS server, set `connection.allow_loopback` to `true` or start the server with `--allow-loopback true`. Otherwise the server refuses such connections, drops such UDP packets, and writes the reason to its log. See [Access to the server itself](./configuration.md#access-to-the-server-itself).
+
 **Update clients that use `tls` without `ca_cert`.** v0.9.0 and older trust a public CA, emSign ECC Root CA - G3, below which anybody can now make certificates ([RUSTSEC-2026-0381](https://rustsec.org/advisories/RUSTSEC-2026-0381.html)). Somebody who controls the network could answer in place of your server. They would not learn the secret, but could see requests that the client sends when it reconnects. Until you can update, set `ca_cert` to the certificate of the CA that your server uses.
 
 **Things that behave differently**

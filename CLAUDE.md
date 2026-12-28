@@ -130,6 +130,7 @@ Client library and binary. Key modules:
 
 Server library and binary. Key modules:
 - `connection/` — `ConnectionAcceptor` reads `ClientHello`, authenticates, then dispatches per-stream `ClientConnect` to TCP/UDP handlers
+- `connection/filter.rs` — `AddressFilter` keeps clients away from loopback addresses (`allow_loopback`). Every address has to pass it after DNS and before it is used
 - `service.rs` — `OmbracServer` high-level API
 
 ### Features
