@@ -105,9 +105,12 @@ async fn client_uses_the_configured_address() -> io::Result<()> {
 #[ntest::timeout(30000)]
 async fn server_limits_the_streams_of_a_client() -> io::Result<()> {
     let port = free_port().await;
-    let server = start_server(port, r#"{ "max_concurrent_streams": 1 }"#)
-        .await
-        .unwrap();
+    let server = start_server(
+        port,
+        r#"{ "max_concurrent_streams": 1, "allow_loopback": true }"#,
+    )
+    .await
+    .unwrap();
     let client = start_client(port, "127.0.0.1:0".parse().unwrap()).await;
     let target = TcpListener::bind("127.0.0.1:0").await?;
     let address = Address::from(target.local_addr()?);
@@ -144,7 +147,9 @@ async fn server_refuses_limits_of_zero() {
 #[ntest::timeout(30000)]
 async fn udp_sessions_end_with_their_client() -> io::Result<()> {
     let port = free_port().await;
-    let server = start_server(port, "{}").await.unwrap();
+    let server = start_server(port, r#"{ "allow_loopback": true }"#)
+        .await
+        .unwrap();
     let client = start_client(port, "127.0.0.1:0".parse().unwrap()).await;
     let target = UdpSocket::bind("127.0.0.1:0").await?;
 

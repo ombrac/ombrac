@@ -81,6 +81,14 @@ The server runs one thread per CPU, and each connection stays on one of them. Th
 
 Use `transport.workers` to leave CPUs to other programs.
 
+## Access to the server itself
+
+Clients can't connect to the loopback addresses of the server, for TCP and UDP. Services that only listen on `127.0.0.1` or `::1`, such as databases and admin pages, are therefore out of their reach. This covers all of `127.0.0.0/8`, `0.0.0.0`, their IPv6 forms such as `::ffff:127.0.0.1`, and domains that point to one of these addresses.
+
+If you want to use such a service through the tunnel, for example a DNS server on `127.0.0.1`, set `connection.allow_loopback` to `true` on the server. Everybody who knows the secret can then reach all of them.
+
+The other addresses of the server and its private network are not blocked, see [Security](./deployment.md#security).
+
 ## UDP packet size
 
 UDP packets with up to 1280 bytes of data always get through. That is enough for QUIC inside the tunnel, which browsers use for HTTP/3, and for DNS. If the link has too small an MTU for them, they are split into two.
@@ -160,6 +168,7 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
 | `auth_timeout_secs` | integer | Seconds to wait for client authentication | `10` |
 | `max_concurrent_streams` | integer | TCP connections that one client is served at once, further ones wait. `transport.max_streams` applies first, so this only matters when it is lower | `4096` |
 | `max_concurrent_datagrams` | integer | UDP packets of one client that may wait at once, for example for DNS | `4096` |
+| `allow_loopback` | bool | Let clients reach services on `127.0.0.1` and `::1` of the server; see [Access to the server itself](#access-to-the-server-itself) | `false` |
 
 **`logging`**
 

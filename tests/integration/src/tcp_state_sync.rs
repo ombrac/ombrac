@@ -7,9 +7,9 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::sync::broadcast;
 
+    use crate::local_acceptor;
     use ombrac::protocol::{Address, Secret};
     use ombrac_client::client::Client;
-    use ombrac_server::connection::ConnectionAcceptor;
 
     fn random_secret() -> Secret {
         use rand::Rng;
@@ -29,7 +29,7 @@ mod tests {
 
         let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
         tokio::spawn(async move {
-            let acceptor = ConnectionAcceptor::new(acceptor, secret);
+            let acceptor = local_acceptor(acceptor, secret);
             acceptor.accept_loop(shutdown_rx).await.unwrap();
         });
 
