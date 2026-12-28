@@ -108,6 +108,15 @@ The QUIC implementation, derived from quinn and quinn-proto 0.11. `proto/` is th
 
 Changes here affect throughput easily. Compare before and after with `benches/tunnel/run.py`.
 
+We maintain this crate ourselves, but quinn still fixes bugs in the code that both have in common. `UPSTREAM` names the commit of quinn's branch `0.11.x` that was merged last. To merge what is new:
+
+1. Run `crates/ombrac-quic/sync-upstream.sh`. It works like `git merge` and leaves conflicts in the files
+2. Solve them. Features that were removed here stay removed. `bbr.rs` and `assembler.rs` are written anew, so check whether what quinn has fixed there is wrong here as well
+3. Carry over changes of its `Cargo.toml`, which the script prints
+4. Run the tests and compare the throughput, then commit together with `UPSTREAM`
+
+To keep this easy, don't change code without need, not even its style.
+
 ### `crates/ombrac-client`
 
 Client library and binary. Key modules:
