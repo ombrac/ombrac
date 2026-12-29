@@ -19,6 +19,9 @@ concurrency:
 # saves caches. Pull requests read those. What a pull request would save, no
 # other branch could read. After a change of the dependencies main starts without
 # build output, as it would save the old output along with the new one.
+#
+# Actions are pinned to a commit, as whoever can move a tag or a branch of them
+# could run code here. Dependabot updates them along with the comment.
 env:
   CARGO_TERM_COLOR: always
   # Debug info of the dependencies takes a third of the cache of a debug build
@@ -34,12 +37,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # New versions come with new lints. They should not fail pull requests that
       # have nothing to do with them, so this one is updated by hand.
       - name: Install toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1
           components: clippy, rustfmt
@@ -66,6 +69,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The only job with macOS, as it can take long until GitHub has a computer
+          # for it. So it builds for Intel as well.
           - arch-name: aarch64-apple-darwin
             os: macos-latest
             target: aarch64-apple-darwin
@@ -82,10 +87,6 @@ jobs:
             os: windows-latest
             target: aarch64-pc-windows-msvc
             file-ext: .exe
-
-          - arch-name: x86_64-apple-darwin
-            os: macos-latest
-            target: x86_64-apple-darwin
 
           - arch-name: x86_64-unknown-linux-gnu
             os: ubuntu-latest
@@ -104,20 +105,20 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           submodules: recursive
 
       - name: Install toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
 
       - name: Cache Rust dependencies
         id: cache
-        uses: Swatinem/rust-cache@master
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -183,105 +184,27 @@ jobs:
           cargo build --release --verbose --bin ombrac-client --features binary --target ${{ matrix.target }}
           cargo build --release --verbose --bin ombrac-server --features binary --target ${{ matrix.target }}
 
+      - name: Build Binaries for Macs with Intel
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          rustup target add x86_64-apple-darwin
+          cargo build --release --verbose --bin ombrac-client --features binary --target x86_64-apple-darwin
+          cargo build --release --verbose --bin ombrac-server --features binary --target x86_64-apple-darwin
+
       - name: Upload Binaries
-        uses: actions/upload-artifact@main
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binaries-${{ matrix.arch-name }}
           path: |
             target/${{ matrix.target }}/release/ombrac-client${{ matrix.file-ext }}
             target/${{ matrix.target }}/release/ombrac-server${{ matrix.file-ext }}
 
+      # Windows for ARM is built on another architecture, which can't run it
       - name: Test
-        if: |
-          matrix.target == 'x86_64-apple-darwin' ||
-          matrix.target == 'x86_64-pc-windows-msvc' ||
-          matrix.target == 'x86_64-unknown-linux-gnu' ||
-          matrix.target == 'aarch64-apple-darwin' ||
-          matrix.target == 'aarch64-unknown-linux-gnu'
+        if: matrix.target != 'aarch64-pc-windows-msvc'
         run: |
           cargo test --verbose --target ${{ matrix.target }}
           cargo test --release --verbose --target ${{ matrix.target }}
-
-  build-ios:
-    runs-on: macos-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@main
-        with:
-          fetch-depth: 1
-          submodules: recursive
-
-      - name: Install toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
-
-      - name: Cache Rust dependencies
-        id: cache
-        uses: Swatinem/rust-cache@master
-        with:
-          key: ios
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Drop build output of other dependencies
-        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: rm -rf target
-
-      - name: Install dependencies
-        run: |
-          rustup target add aarch64-apple-ios
-          rustup target add x86_64-apple-ios
-
-      - name: Build
-        env:
-          IPHONEOS_DEPLOYMENT_TARGET: 17.5
-        run: |
-          cargo build --verbose --features binary --target aarch64-apple-ios
-          cargo build --verbose --features binary --target x86_64-apple-ios
-
-
-  build-android:
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@main
-        with:
-          fetch-depth: 1
-          submodules: recursive
-
-      - name: Install toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
-
-      - name: Cache Rust dependencies
-        id: cache
-        uses: Swatinem/rust-cache@master
-        with:
-          key: android
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Drop build output of other dependencies
-        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: rm -rf target
-
-      - name: Install dependencies
-        run: |
-          sudo apt update
-          sudo apt install -y gcc-multilib
-          cargo install cargo-ndk
-          rustup target add aarch64-linux-android
-          rustup target add x86_64-linux-android
-
-      - name: Build
-        run: |
-          cargo ndk -t arm64-v8a -t x86_64 build --verbose
-          cargo ndk -t arm64-v8a -t x86_64 build --verbose --features binary
-
 
   build-docker:
     runs-on: ${{ matrix.os }}
@@ -298,14 +221,14 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@master
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       # Compiles both binaries. Release builds read this cache as well
       - name: Build server image
-        uses: docker/build-push-action@master
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./Dockerfile
@@ -319,7 +242,7 @@ jobs:
           cache-to: ${{ github.ref == 'refs/heads/main' && format('type=gha,mode=max,scope=docker-{0}', matrix.arch) || '' }}
 
       - name: Build client image
-        uses: docker/build-push-action@master
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./Dockerfile
@@ -344,20 +267,19 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           submodules: recursive
 
       - name: Install toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-          targets: ${{ matrix.target }}
 
       - name: Cache Rust dependencies
         id: cache
-        uses: Swatinem/rust-cache@master
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: dry-publish
           save-if: ${{ github.ref == 'refs/heads/main' }}

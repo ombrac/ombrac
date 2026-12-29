@@ -6,23 +6,24 @@ For more detail, set `logging.log_level` to `DEBUG`, or start the program with `
 
 ## The client does not start
 
-The client connects before it opens its proxies, and ends if that fails.
+The client ends if a setting is wrong or the server turns it away. If it only can't reach the server, it says `can't reach the server yet, trying again` with the reason, and goes on.
 
 | Message | Reason |
 |---------|--------|
-| `client authentication timed out after 10s` | No answer from the server, see [below](#no-answer-from-the-server) |
+| `client authentication timed out after 10s` | No answer from the server, see [below](#no-answer-from-the-server). The client tries again |
 | `the server closed the connection during authentication` | The secrets differ, or one side is v0.8.0 or older, see [Upgrading](./upgrading.md). The log of the server says more. With `m-tls` on the server, it can also be a client without a certificate |
 | `connection lost` | The client is v0.8.0 or older and the server is newer, see [Upgrading](./upgrading.md) |
 | `the server speaks version … of the protocol` | Update the older side, see [Upgrading](./upgrading.md) |
-| `the server has reached its limit of connections` | Raise `connection.max_connections` of the server |
+| `the server has reached its limit of connections` | Raise `connection.max_connections` of the server. The client tries again |
 | `this is not the server` | Whoever answered does not know the secret. Check the address in `server` |
 | `invalid peer certificate: UnknownIssuer` | The certificate does not come from a public CA. Set `ca_cert` to the certificate of your own CA, or to the one of the server if it is self-signed. The CAs of your system are not used |
 | `certificate not valid for name "…"` | The certificate is for another name than the one in `server`. Connect to the name that the message lists, or set `server_name` to it |
 | `invalid peer certificate: Expired` | Renew the certificate and restart the server. Check the clock of the client too |
 | `peer doesn't support any known protocol` | `alpn_protocols` differs between the two sides |
-| `failed to lookup address information` | The name of the server can't be resolved |
+| `failed to lookup address information` | The name of the server can't be resolved. The client tries again, as the network may not be up yet |
 | `invalid server address` | The port is missing in `server` |
 | `no endpoints were configured or enabled` | Set `socks`, `http` or both in `endpoint` |
+| `the SOCKS endpoint can't listen on …: Address already in use` | Another program uses the port, maybe a second client. If the other proxy works, the client goes on with that one |
 | `failed to load configuration: …` | The message names the line and the column. JSON allows no comma after the last entry, and no comments |
 | `warning: unknown field '…'` | The name is misspelt or in the wrong section, and has no effect |
 
@@ -43,14 +44,14 @@ The client connects before it opens its proxies, and ends if that fails.
 
 ## The client runs, but something does not work
 
-**`the SOCKS endpoint shut down due to an error: Address already in use`**
-Another program uses the port. The client goes on without this proxy.
-
 **A website does not load, and curl says `Connection reset by peer` or `Empty reply from server`**
 The server could not reach the destination. The client logs why, such as `Connection refused` or `dns resolution failed`. With [fast open](./configuration.md#fast-open) an application is told too late for a proper error. To see one, set `endpoint.fast_open` to `false`.
 
 **`the server does not let clients reach its loopback addresses`**
 The destination is `127.0.0.1` or another address that means the server itself, or a domain that points there. To allow it, see [Access to the server itself](./configuration.md#access-to-the-server-itself).
+
+**`the server allows no more connections of this client at once`**
+Applications have more connections open than `transport.max_streams` of the server allows, so new ones wait until others end. Raise it if the applications really need that many.
 
 **`connection lost, attempting to reconnect`**
 The server was restarted or the network has changed. The client connects again when it is needed, see [Reconnecting](./configuration.md#reconnecting).

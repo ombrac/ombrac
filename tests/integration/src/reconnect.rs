@@ -116,6 +116,12 @@ async fn connect() -> (Arc<UnreliableConnection>, Arc<Switch>) {
 }
 
 async fn connect_with(verifies_server: bool) -> (Arc<UnreliableConnection>, Arc<Switch>) {
+    let (transport, switch) = unreliable(verifies_server);
+    let client = ClientConnection::new(transport, SECRET, None).await;
+    (Arc::new(client.unwrap()), switch)
+}
+
+fn unreliable(verifies_server: bool) -> (Unreliable, Arc<Switch>) {
     let (inner, acceptor) = mock_transport_pair();
     let switch = Arc::new(Switch {
         up: AtomicBool::new(true),
@@ -129,8 +135,41 @@ async fn connect_with(verifies_server: bool) -> (Arc<UnreliableConnection>, Arc<
         verifies_server,
         switch: switch.clone(),
     };
-    let client = ClientConnection::new(transport, SECRET, None).await;
-    (Arc::new(client.unwrap()), switch)
+    (transport, switch)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_can_start_before_the_server() {
+    let (transport, switch) = unreliable(true);
+    switch.off();
+    let client = ClientConnection::new_or_retry(transport, SECRET, None).await;
+    let client = Arc::new(client.unwrap());
+    assert!(client.connection().is_none());
+
+    // As after a lost connection, this is one more attempt.
+    let error = client.open_early(somewhere()).await.map(drop).unwrap_err();
+    assert_eq!(error.to_string(), "it is off");
+
+    switch.on();
+    let start = Instant::now();
+    client.open_early(somewhere()).await.unwrap();
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(client.connection().is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_does_not_start_if_it_is_refused() {
+    let (transport, switch) = unreliable(true);
+    switch.refuses.store(true, Ordering::Relaxed);
+    let refused = ClientConnection::new_or_retry(transport, SECRET, None).await;
+    let error = refused.map(drop).unwrap_err();
+    assert!(error.to_string().contains("same secret"), "{error}");
+
+    let (transport, switch) = unreliable(true);
+    switch.genuine.store(false, Ordering::Relaxed);
+    let not_genuine = ClientConnection::new_or_retry(transport, SECRET, None).await;
+    let error = not_genuine.map(drop).unwrap_err();
+    assert!(error.to_string().contains("not the server"), "{error}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -369,6 +408,54 @@ async fn a_server_is_followed_to_its_new_address() {
     let server = start_server(&new, &pki, SECRET);
     echo(&client, &target).await.unwrap();
     kill(other).await;
+    kill(server).await;
+}
+
+/// A computer that is starting may have no DNS yet.
+#[tokio::test]
+#[ntest::timeout(60000)]
+async fn a_client_can_start_before_the_name_of_the_server_is_known() {
+    let pki = generate_pki();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap();
+    let target = echo_server().await;
+    let server = start_server(&socket, &pki, SECRET);
+
+    let known = Arc::new(AtomicBool::new(false));
+    let dns = known.clone();
+    let resolver = Resolver::new(move || {
+        let known = dns.load(Ordering::Relaxed);
+        async move {
+            match known {
+                true => Ok(vec![addr]),
+                false => Err(io::Error::other("no DNS")),
+            }
+        }
+    });
+    let mut config = client_config(addr, &pki);
+    config.server_addr = None;
+    config.resolver = Some(resolver);
+    let client = Client::new_or_retry(QuicClient::new(config).unwrap(), SECRET, None)
+        .await
+        .unwrap();
+
+    known.store(true, Ordering::Relaxed);
+    echo(&client, &target).await.unwrap();
+    kill(server).await;
+}
+
+#[tokio::test]
+#[ntest::timeout(60000)]
+async fn a_client_does_not_start_with_a_wrong_certificate() {
+    let pki = generate_pki();
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server = start_server(&socket, &pki, SECRET);
+    let other_pki = generate_pki();
+    let config = client_config(socket.local_addr().unwrap(), &other_pki);
+
+    let client = Client::new_or_retry(QuicClient::new(config).unwrap(), SECRET, None).await;
+    let error = client.map(drop).unwrap_err();
+    assert!(error.to_string().contains("certificate"), "{error}");
     kill(server).await;
 }
 

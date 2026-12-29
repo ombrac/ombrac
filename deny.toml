@@ -1,0 +1,10 @@
+# Read by the workflow "Audit", or by hand with `cargo deny check advisories`
+
+[graph]
+all-features = true
+
+[advisories]
+# That nobody maintains a crate any more is no reason to stop everything else.
+# Vulnerabilities, and code that is unsound, still are.
+unmaintained = "none"
+unsound = "all"

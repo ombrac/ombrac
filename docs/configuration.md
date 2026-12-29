@@ -59,7 +59,7 @@ A plain HTTP request through the HTTP proxy is always sent on at once, whatever 
 
 ## Reconnecting
 
-A client that has lost its server tries again when it is needed, at first after a second and later every 10 seconds. If `server` is a domain, it is looked up again each time, so the server may move to another address. An address that works is kept, even if DNS lists others before it.
+A client that has lost its server, or can't reach it when it starts, tries again at first after a second and later every 10 seconds. If `server` is a domain, it is looked up again each time, so the server may move to another address. An address that works is kept, even if DNS lists others before it.
 
 A server that was restarted does not know its clients any more. It tells them so as soon as they send something, and they connect again at once. This needs the same `tls_key` as before the restart. With `insecure` the key is a new one each time, and clients only notice after the `idle_timeout`.
 
@@ -121,7 +121,7 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
     "congestion": "bbr",
     "idle_timeout": 30000,
     "keep_alive": 8000,
-    "max_streams": 1000
+    "max_streams": 4096
   },
   "connection": {
     "max_connections": 10000,
@@ -154,7 +154,7 @@ Add `net.core.rmem_max=4194304` to a file in `/etc/sysctl.d/` to keep the settin
 | `cwnd_init` | integer | Initial congestion window (bytes) | |
 | `idle_timeout` | integer | Idle timeout before closing connection (ms) | `30000` |
 | `keep_alive` | integer | Keep-alive interval (ms) | `8000` |
-| `max_streams` | integer | TCP connections that one client can have open at once. Further ones wait until another one ends | `1000` |
+| `max_streams` | integer | TCP connections that one client can have open at once. Further ones wait until another one ends | `4096` |
 | `stream_receive_window` | integer | Largest per-stream receive window (bytes); see [Flow-control windows](#flow-control-windows) | `67108864` |
 | `receive_window` | integer | Receive window for the whole connection (bytes) | *(unlimited)* |
 | `send_window` | integer | Max unacknowledged bytes buffered for sending, whole connection | `67108864` |

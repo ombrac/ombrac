@@ -830,10 +830,8 @@ fn zero_rtt_rejection() {
     let s2 = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
     assert_eq!(s, s2);
 
-    let mut recv = pair.server_recv(server_ch, s2);
-    let mut chunks = recv.read().unwrap();
-    assert_eq!(chunks.next(usize::MAX), Err(ReadError::Blocked));
-    let _ = chunks.finalize();
+    // The server has not seen what was sent with 0-RTT, so it does not know the stream
+    assert_eq!(pair.server_streams(server_ch).accept(Dir::Uni), None);
     assert_eq!(pair.client_conn_mut(client_ch).stats().path.lost_packets, 0);
 
     // Rejecting early data must release the entire send window for 1-RTT traffic.

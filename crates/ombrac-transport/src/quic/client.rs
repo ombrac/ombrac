@@ -39,7 +39,8 @@ impl fmt::Debug for Resolver {
 pub struct Config {
     pub bind_addr: SocketAddr,
     pub server_name: String,
-    pub server_addr: SocketAddr,
+    /// Where the server is, if that is known without `resolver`.
+    pub server_addr: Option<SocketAddr>,
     /// Looks up the server again before it is connected to once more, as its
     /// address may have changed. `server_addr` is only used at first then.
     pub resolver: Option<Resolver>,
@@ -56,16 +57,33 @@ pub struct Config {
 impl Config {
     pub fn new(server_addr: SocketAddr, server_name: String) -> Self {
         Self {
-            server_name,
-            server_addr,
-            resolver: None,
+            server_addr: Some(server_addr),
             bind_addr: any_addr_for(server_addr),
+            ..Self::empty(server_name)
+        }
+    }
+
+    /// For a server whose address has to be looked up.
+    pub fn with_resolver(resolver: Resolver, server_name: String) -> Self {
+        Self {
+            resolver: Some(resolver),
+            ..Self::empty(server_name)
+        }
+    }
+
+    fn empty(server_name: String) -> Self {
+        Self {
+            server_name,
+            server_addr: None,
+            resolver: None,
+            // Changes to IPv6 when the server turns out to need it.
+            bind_addr: (Ipv4Addr::UNSPECIFIED, 0).into(),
             root_ca_path: None,
             client_cert_key_paths: None,
             skip_server_verification: false,
             enable_zero_rtt: false,
             alpn_protocols: Vec::new(),
-            transport_config: Arc::new(ombrac_quic::TransportConfig::default()),
+            transport_config: Arc::new(TransportConfig::default().0),
         }
     }
 
@@ -169,7 +187,8 @@ pub struct Client {
 /// Where the server was seen last.
 #[derive(Debug, Clone, Copy)]
 struct Target {
-    addr: SocketAddr,
+    /// Not known until the server was looked up for the first time.
+    addr: Option<SocketAddr>,
     /// Whether somebody has tried this address, or may still be trying it.
     tried: bool,
     /// Whether the last attempt has reached the server there.
@@ -184,11 +203,11 @@ impl Target {
     /// Stays with the one that has worked, even if DNS lists others first, as
     /// there may be routes or firewall rules for it. Goes on to the next one if
     /// it did not work.
-    fn choose(&self, addrs: &[SocketAddr]) -> SocketAddr {
-        match addrs.iter().position(|addr| *addr == self.addr) {
+    fn choose(&self, addrs: &[SocketAddr]) -> Option<SocketAddr> {
+        match addrs.iter().position(|addr| Some(*addr) == self.addr) {
             Some(_) if self.reached => self.addr,
-            Some(index) => addrs[(index + 1) % addrs.len()],
-            None => addrs.first().copied().unwrap_or(self.addr),
+            Some(index) => Some(addrs[(index + 1) % addrs.len()]),
+            None => addrs.first().copied().or(self.addr),
         }
     }
 }
@@ -261,9 +280,11 @@ impl Client {
     }
 
     /// The address of the server to try next.
-    async fn next_server_addr(&self) -> SocketAddr {
+    async fn next_server_addr(&self) -> io::Result<SocketAddr> {
         let target = *lock(&self.target);
         let addr = match &self.config.resolver {
+            // There is no other address to go on with, so this has to work.
+            Some(resolver) if target.addr.is_none() => target.choose(&resolver.0().await?),
             Some(resolver) if target.tried => {
                 let addrs = match tokio::time::timeout(LOOKUP_LIMIT, resolver.0()).await {
                     Ok(Ok(addrs)) => addrs,
@@ -280,14 +301,18 @@ impl Client {
             }
             _ => target.addr,
         };
+        let addr = addr.ok_or_else(|| {
+            let message = format!("found no address of '{}'", self.config.server_name);
+            io::Error::new(io::ErrorKind::NotFound, message)
+        })?;
         // Until it has worked. The caller may give up at any time.
         *lock(&self.target) = Target {
-            addr,
+            addr: Some(addr),
             tried: true,
             reached: false,
             has_session: target.has_session,
         };
-        addr
+        Ok(addr)
     }
 
     /// Changes to a socket that can reach the address, unless the user wants a
@@ -309,7 +334,7 @@ impl Client {
     /// With 0-RTT, this returns before the server has answered if there is a
     /// session with it that can be resumed.
     pub async fn connect(&self) -> Result<ombrac_quic::Connection> {
-        let server_addr = self.next_server_addr().await;
+        let server_addr = self.next_server_addr().await?;
         self.match_address_family(server_addr)?;
         let mut connecting = self
             .endpoint
@@ -386,7 +411,7 @@ impl crate::Initiator for Client {
     }
 
     async fn connect(&self) -> io::Result<Self::Connection> {
-        Client::connect(self).await.map_err(io::Error::other)
+        Client::connect(self).await.map_err(io::Error::from)
     }
 
     fn verifies_server(&self) -> bool {
@@ -408,22 +433,33 @@ mod tests {
     fn stays_with_an_address_that_works() {
         let addr = |host: u8| SocketAddr::from(([192, 0, 2, host], 443));
         let working = Target {
-            addr: addr(2),
+            addr: Some(addr(2)),
             tried: true,
             reached: true,
             has_session: true,
         };
-        assert_eq!(working.choose(&[addr(1), addr(2), addr(3)]), addr(2));
-        assert_eq!(working.choose(&[addr(1), addr(3)]), addr(1), "it moved");
-        assert_eq!(working.choose(&[]), addr(2), "DNS does not work");
+        let choose = |target: Target, hosts: &[u8]| {
+            let addrs: Vec<_> = hosts.iter().map(|host| addr(*host)).collect();
+            target.choose(&addrs)
+        };
+        assert_eq!(choose(working, &[1, 2, 3]), Some(addr(2)));
+        assert_eq!(choose(working, &[1, 3]), Some(addr(1)), "it moved");
+        assert_eq!(choose(working, &[]), Some(addr(2)), "DNS does not work");
 
         let failing = Target {
             reached: false,
             ..working
         };
-        assert_eq!(failing.choose(&[addr(1), addr(2), addr(3)]), addr(3));
-        assert_eq!(failing.choose(&[addr(1), addr(2)]), addr(1));
-        assert_eq!(failing.choose(&[addr(2)]), addr(2));
+        assert_eq!(choose(failing, &[1, 2, 3]), Some(addr(3)));
+        assert_eq!(choose(failing, &[1, 2]), Some(addr(1)));
+        assert_eq!(choose(failing, &[2]), Some(addr(2)));
+
+        let unknown = Target {
+            addr: None,
+            ..failing
+        };
+        assert_eq!(choose(unknown, &[1, 2]), Some(addr(1)));
+        assert_eq!(choose(unknown, &[]), None);
     }
 }
 

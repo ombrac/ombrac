@@ -5,11 +5,12 @@ mod stream;
 
 use std::future::Future;
 use std::io;
+use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use arc_swap::{ArcSwap, Guard};
+use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use futures::StreamExt;
 use futures::future::{BoxFuture, FutureExt};
@@ -48,6 +49,9 @@ const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
 /// This is how long the client may stay offline after the server is back, and an
 /// attempt costs no more than a few packets.
 const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(10);
+
+/// Time between two warnings that requests have to wait for others [default: 1 minute]
+const STREAM_LIMIT_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Returns a multiplier in `[0.8, 1.2)` to add ±20% jitter to backoff durations.
 ///
@@ -128,7 +132,8 @@ where
     C: Connection,
 {
     transport: T,
-    connection: ArcSwap<C>,
+    /// The last connection. Nothing until the server was reached for the first time.
+    connection: ArcSwapOption<C>,
     connection_id: AtomicU64,
     /// Held during an attempt to reconnect, until the server has accepted the secret.
     reconnect_lock: Arc<Mutex<()>>,
@@ -139,6 +144,8 @@ where
     secret: Secret,
     options: Bytes,
     metrics: Metrics,
+    /// When a request had to wait because of the limit of streams, and that was logged.
+    last_limit_warning: std::sync::Mutex<Option<Instant>>,
 }
 
 impl<T, C> ClientConnection<T, C>
@@ -150,36 +157,77 @@ where
     ///
     /// This involves performing authentication with the server.
     pub async fn new(transport: T, secret: Secret, options: Option<Bytes>) -> io::Result<Self> {
-        let options = options.unwrap_or_default();
-        let deadline = Instant::now() + AUTH_TIMEOUT;
-        let authenticated = before(deadline, async {
-            let (connection, answer) = say_hello(&transport, secret, options.clone()).await?;
-            answer.accepted().await?;
-            Ok(connection)
-        });
-        let connection = match authenticated.await {
-            Ok(conn) => conn,
+        let client = Self::unconnected(transport, secret, options);
+        match client.connect().await {
+            Ok(()) => Ok(client),
             Err(err) => {
                 error!(
                     error = %err,
                     error_kind = ?err.kind(),
                     "failed to initialize connection"
                 );
-                return Err(err);
+                Err(err)
             }
-        };
+        }
+    }
 
-        Ok(Self {
+    /// Like [`new`](Self::new), but does without the server for now if it can't
+    /// be reached. Whatever needs it then tries again, as after a connection was
+    /// lost.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if trying again would not help, for example because the
+    /// secret is wrong.
+    pub async fn new_or_retry(
+        transport: T,
+        secret: Secret,
+        options: Option<Bytes>,
+    ) -> io::Result<Self> {
+        let client = Self::unconnected(transport, secret, options);
+        let started = Instant::now();
+        match client.connect().await {
+            Ok(()) => Ok(client),
+            Err(err) if may_work_later(&err) => {
+                warn!(
+                    error = %err,
+                    error_kind = ?err.kind(),
+                    "can't reach the server yet, trying again"
+                );
+                lock(&client.backoff).failed(started, &err);
+                Ok(client)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn unconnected(transport: T, secret: Secret, options: Option<Bytes>) -> Self {
+        Self {
             transport,
-            connection: ArcSwap::new(Arc::new(connection)),
+            connection: ArcSwapOption::empty(),
             connection_id: AtomicU64::new(0),
             reconnect_lock: Default::default(),
             backoff: Default::default(),
             changed: Notify::new(),
             secret,
-            options,
+            options: options.unwrap_or_default(),
             metrics: Metrics::new(),
+            last_limit_warning: Default::default(),
+        }
+    }
+
+    /// Connects for the first time, and waits until the server has accepted the secret.
+    async fn connect(&self) -> io::Result<()> {
+        let deadline = Instant::now() + AUTH_TIMEOUT;
+        let connection = before(deadline, async {
+            let (connection, answer) =
+                say_hello(&self.transport, self.secret, self.options.clone()).await?;
+            answer.accepted().await?;
+            Ok(connection)
         })
+        .await?;
+        self.connection.store(Some(Arc::new(connection)));
+        Ok(())
     }
 
     /// Returns a clone-able handle to client-side runtime metrics.
@@ -244,8 +292,7 @@ where
         data: &[Bytes],
     ) -> io::Result<(C::Stream, Arc<C>)> {
         self.with_retry(|conn| async move {
-            let conn = Guard::into_inner(conn);
-            let mut stream = conn.open_bidirectional().await?;
+            let mut stream = self.next_stream(&conn).await?;
             stream.write_all(request).await?;
             for piece in data {
                 stream.write_all(piece).await?;
@@ -255,9 +302,33 @@ where
         .await
     }
 
-    /// Gets a reference to the current connection.
-    pub fn connection(&self) -> Guard<Arc<C>> {
-        self.connection.load()
+    /// Opens a stream, which has to wait while the server allows no more of them.
+    async fn next_stream(&self, connection: &C) -> io::Result<C::Stream> {
+        let mut opening = pin!(connection.open_bidirectional());
+        if let Some(stream) = (&mut opening).now_or_never() {
+            return stream;
+        }
+        self.warn_of_stream_limit();
+        opening.await
+    }
+
+    fn warn_of_stream_limit(&self) {
+        let now = Instant::now();
+        let mut last_warning = lock(&self.last_limit_warning);
+        if last_warning.is_some_and(|last| now - last < STREAM_LIMIT_WARNING_INTERVAL) {
+            return;
+        }
+        *last_warning = Some(now);
+        warn!(
+            "the server allows no more connections of this client at once, so new ones wait \
+             until others end, see 'transport.max_streams' of the server"
+        );
+    }
+
+    /// Gets the current connection, which may be lost by now. There is none if
+    /// the server was never reached, see [`new_or_retry`](Self::new_or_retry).
+    pub fn connection(&self) -> Option<Arc<C>> {
+        self.connection.load_full()
     }
 
     /// Rebind the transport to a new socket to ensure a clean state for reconnection.
@@ -289,30 +360,27 @@ where
     /// from the retry attempt if reconnection fails.
     pub(crate) async fn with_retry<F, Fut, R>(&self, operation: F) -> io::Result<R>
     where
-        F: Fn(Guard<Arc<C>>) -> Fut,
+        F: Fn(Arc<C>) -> Fut,
         Fut: Future<Output = io::Result<R>>,
     {
         // The id comes first. If the connection is replaced in between, this finds
         // that out in `reconnect` instead of replacing the new one again.
         let old_conn_id = self.connection_id.load(Ordering::Acquire);
-        let connection = self.connection.load();
-
-        match operation(connection).await {
-            Ok(result) => Ok(result),
-            Err(e) if is_connection_error(&e) => {
-                warn!(
+        if let Some(connection) = self.connection() {
+            match operation(connection).await {
+                Err(e) if is_connection_error(&e) => warn!(
                     error = %e,
                     error_kind = ?e.kind(),
                     "connection lost, attempting to reconnect"
-                );
-                // Attempt reconnection - if it fails, return the reconnection error
-                self.reconnect(old_conn_id).await?;
-                // Retry the operation with the new connection
-                let new_connection = self.connection.load();
-                operation(new_connection).await
+                ),
+                result => return result,
             }
-            Err(e) => Err(e),
         }
+        // Attempt reconnection - if it fails, return the reconnection error
+        self.reconnect(old_conn_id).await?;
+        // Retry the operation with the new connection
+        let new_connection = self.connection().ok_or(io::ErrorKind::NotConnected)?;
+        operation(new_connection).await
     }
 
     /// Replaces a lost connection, with exponential backoff between the attempts.
@@ -399,7 +467,7 @@ where
         };
 
         let connection = Arc::new(connection);
-        self.connection.store(connection.clone());
+        self.connection.store(Some(connection.clone()));
         self.connection_id.fetch_add(1, Ordering::Release);
         self.changed.notify_waiters();
 
@@ -480,8 +548,8 @@ where
     }
 }
 
-fn lock(backoff: &std::sync::Mutex<Backoff>) -> MutexGuard<'_, Backoff> {
-    backoff.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<S>(state: &std::sync::Mutex<S>) -> MutexGuard<'_, S> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Runs a part of the authentication, which has to be done by the deadline.
@@ -576,11 +644,12 @@ impl<S: Stream> PendingAnswer<S> {
 /// A server that does not know the secret of a client closes the connection, and
 /// does not say why. One of version 1 does the same for this version.
 fn explain_refusal(e: io::Error) -> io::Error {
-    if !is_connection_error(&e) {
+    // Without an answer, the server is only out of reach.
+    if !is_connection_error(&e) || e.kind() == io::ErrorKind::TimedOut {
         return e;
     }
     io::Error::new(
-        e.kind(),
+        io::ErrorKind::PermissionDenied,
         format!(
             "the server closed the connection during authentication, \
              check that both sides have the same secret and version ({e})"
@@ -601,6 +670,22 @@ fn is_connection_error(e: &io::Error) -> bool {
             | io::ErrorKind::UnexpectedEof
             | io::ErrorKind::NetworkUnreachable
             | io::ErrorKind::NetworkDown
+    )
+}
+
+/// Whether the first attempt to connect may have failed because of the network, or
+/// because the server is not running. Anything else needs somebody to look at it.
+fn may_work_later(e: &io::Error) -> bool {
+    !matches!(
+        e.kind(),
+        // The other side refuses the secret, or does not know it.
+        io::ErrorKind::PermissionDenied
+            // It speaks another version.
+            | io::ErrorKind::Unsupported
+            // It has the wrong certificate, or is something else.
+            | io::ErrorKind::InvalidData
+            // The address of the server is misspelt.
+            | io::ErrorKind::InvalidInput
     )
 }
 

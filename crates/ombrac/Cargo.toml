@@ -14,6 +14,8 @@ default = []
 
 # Configuration of the client and the server
 config = ["dep:clap", "dep:serde_ignored", "dep:serde_json"]
+# Limits of the system, for the binaries
+limits = ["dep:libc"]
 # Logs of the binaries
 logging = ["config", "dep:tracing-appender", "dep:tracing-subscriber"]
 
@@ -31,6 +33,9 @@ serde_ignored = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tracing-appender = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, features = ["ansi", "env-filter", "registry"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true, optional = true }
 
 [lints]
 workspace = true

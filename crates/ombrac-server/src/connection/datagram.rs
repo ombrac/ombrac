@@ -1,8 +1,8 @@
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -25,6 +25,8 @@ use crate::connection::{dns, spawn_in_current_span};
 // --- Resource Limits ---
 const MAX_SESSIONS: u64 = 8192;
 const MAX_CACHED_DOMAINS: u64 = 8192;
+/// Most sessions only have one. With more than this, the oldest may change its address.
+const MAX_SESSION_DOMAINS: usize = 16;
 const MAX_UDP_RECV_BUFFER_SIZE: usize = 65535;
 
 // --- Timeouts & TTL ---
@@ -32,6 +34,7 @@ const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(65);
 /// The cache only looks for idle sessions when it is used, or told to. Until
 /// then they would keep their sockets.
 const SESSION_CLEANUP_INTERVAL: Duration = Duration::from_secs(10);
+/// How long new sessions use an address that was looked up for another one.
 const DNS_CACHE_TTL: Duration = Duration::from_secs(300);
 const DATAGRAM_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -54,6 +57,9 @@ pub(crate) struct DatagramSession {
     // One socket per address family, opened for the first packet that needs it.
     ipv4: OnceCell<SessionSocket>,
     ipv6: OnceCell<SessionSocket>,
+    /// Where the packets to a domain go. This stays the same during a session,
+    /// as another address of the domain would not know what was sent so far.
+    domains: Mutex<Vec<(Bytes, IpAddr)>>,
     upstream_bytes: AtomicU64,
     downstream_bytes: Arc<AtomicU64>,
     destination: Address,
@@ -65,6 +71,7 @@ impl DatagramSession {
         Self {
             ipv4: OnceCell::new(),
             ipv6: OnceCell::new(),
+            domains: Mutex::default(),
             upstream_bytes: AtomicU64::new(0),
             downstream_bytes: Arc::default(),
             destination,
@@ -78,6 +85,40 @@ impl DatagramSession {
             SocketAddr::V4(_) => &self.ipv4,
             SocketAddr::V6(_) => &self.ipv6,
         }
+    }
+
+    fn domains(&self) -> MutexGuard<'_, Vec<(Bytes, IpAddr)>> {
+        self.domains.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Where packets for `address` go, if that is known without a DNS lookup.
+    fn known_addr(&self, address: &Address) -> Option<SocketAddr> {
+        match address {
+            Address::SocketV4(addr) => Some(SocketAddr::V4(*addr)),
+            Address::SocketV6(addr) => Some(SocketAddr::V6(*addr)),
+            Address::Domain(domain, port) => {
+                let domains = self.domains();
+                let (_, ip) = domains.iter().find(|(known, _)| known == domain)?;
+                Some(SocketAddr::new(*ip, *port))
+            }
+        }
+    }
+
+    /// Keeps the address that was looked up for the packets of this session,
+    /// unless another packet was faster. Returns the one that is used.
+    fn keep_addr(&self, address: &Address, found: SocketAddr) -> SocketAddr {
+        let Address::Domain(domain, port) = address else {
+            return found;
+        };
+        let mut domains = self.domains();
+        if let Some((_, ip)) = domains.iter().find(|(known, _)| known == domain) {
+            return SocketAddr::new(*ip, *port);
+        }
+        if domains.len() == MAX_SESSION_DOMAINS {
+            domains.remove(0);
+        }
+        domains.push((domain.clone(), found.ip()));
+        found
     }
 
     fn count_upstream(&self, data: &Bytes) {
@@ -149,7 +190,9 @@ impl<C: Connection> DatagramTunnel<C> {
     fn create_dns_cache() -> Cache<Bytes, IpAddr> {
         Cache::builder()
             .max_capacity(MAX_CACHED_DOMAINS)
-            .time_to_idle(DNS_CACHE_TTL)
+            // Not by idle time, or a domain that is always in use would keep its
+            // first address forever.
+            .time_to_live(DNS_CACHE_TTL)
             .build()
     }
 
@@ -219,7 +262,7 @@ impl<C: Connection> DatagramTunnel<C> {
         // Packets of a known session to a known address leave right here. That
         // keeps them in order and costs no task for each of them.
         if let Some(session) = self.sessions.get(&session_id).await
-            && let Some(dest) = cached_addr(&self.dns_cache, &address).await
+            && let Some(dest) = session.known_addr(&address)
             && self.filter.allows(&dest)
             && let Some(SessionSocket { socket, .. }) = session.socket_for(dest).get()
         {
@@ -253,6 +296,7 @@ impl<C: Connection> DatagramTunnel<C> {
                 }
             };
             let session = tunnel.get_or_create_session(session_id, &address).await;
+            let dest = session.keep_addr(&address, dest);
             let socket = match tunnel.get_or_open_socket(session_id, &session, dest).await {
                 Ok(socket) => socket,
                 Err(err) => {
@@ -426,18 +470,6 @@ impl<C: Connection> DownstreamHandler<C> {
     }
 }
 
-/// The socket address of `address`, if that is known without a DNS lookup.
-async fn cached_addr(dns_cache: &Cache<Bytes, IpAddr>, address: &Address) -> Option<SocketAddr> {
-    match address {
-        Address::SocketV4(addr) => Some(SocketAddr::V4(*addr)),
-        Address::SocketV6(addr) => Some(SocketAddr::V6(*addr)),
-        Address::Domain(domain, port) => {
-            let ip = dns_cache.get(domain).await?;
-            Some(SocketAddr::new(ip, *port))
-        }
-    }
-}
-
 /// Finds out where to send packets for `address`.
 ///
 /// # Errors
@@ -468,4 +500,47 @@ async fn lookup_host(
     // the first successful result, and subsequent lookups will use the cache.
     dns_cache.insert(domain.clone(), addr.ip()).await;
     Ok(addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addr(address: &str) -> SocketAddr {
+        address.parse().unwrap()
+    }
+
+    fn domain(address: &str) -> Address {
+        Address::try_from(address).unwrap()
+    }
+
+    #[test]
+    fn a_session_stays_with_the_address_of_a_domain() {
+        let game = domain("game.example:1000");
+        let session = DatagramSession::new(game.clone());
+        assert_eq!(session.known_addr(&game), None);
+
+        let first = addr("192.0.2.1:1000");
+        assert_eq!(session.keep_addr(&game, first), first);
+        assert_eq!(session.known_addr(&game), Some(first));
+        // Somebody else has looked it up again meanwhile.
+        assert_eq!(session.keep_addr(&game, addr("192.0.2.2:1000")), first);
+        // The port belongs to the packet.
+        assert_eq!(
+            session.known_addr(&domain("game.example:2000")),
+            Some(addr("192.0.2.1:2000"))
+        );
+    }
+
+    #[test]
+    fn a_session_with_many_domains_takes_little_memory() {
+        let session = DatagramSession::new(domain("0.example:53"));
+        for i in 0..100 {
+            let address = domain(&format!("{i}.example:53"));
+            session.keep_addr(&address, addr("192.0.2.1:53"));
+        }
+        assert_eq!(session.domains().len(), MAX_SESSION_DOMAINS);
+        assert!(session.known_addr(&domain("99.example:53")).is_some());
+        assert_eq!(session.known_addr(&domain("0.example:53")), None);
+    }
 }

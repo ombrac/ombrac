@@ -46,7 +46,7 @@ async fn connect(server: SocketAddr, pki: &PkiPaths) -> Client {
 async fn lose_connection(client: &Client) {
     // The session comes shortly after the handshake.
     tokio::time::sleep(Duration::from_millis(100)).await;
-    client.connection().close(0u32.into(), b"");
+    client.connection().unwrap().close(0u32.into(), b"");
 }
 
 async fn visit(client: &Client, target: &Address) {
