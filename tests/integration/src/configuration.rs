@@ -64,10 +64,13 @@ const IMPATIENT: &str = r#"{ "tls_mode": "insecure", "idle_timeout": 500 }"#;
 #[tokio::test]
 #[ntest::timeout(30000)]
 async fn client_starts_without_the_server() -> io::Result<()> {
-    let port = free_port().await;
+    // Keeps the port from other tests until the server needs it.
+    let silent = UdpSocket::bind("127.0.0.1:0").await?;
+    let port = silent.local_addr()?.port();
     let endpoint = r#"{ "socks": "127.0.0.1:0" }"#;
     let client = build_client(port, "k", endpoint, IMPATIENT).await.unwrap();
 
+    drop(silent);
     let server = start_server(port, r#"{ "allow_loopback": true }"#)
         .await
         .unwrap();
