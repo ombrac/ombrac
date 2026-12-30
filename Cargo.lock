@@ -253,7 +253,7 @@ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "benches"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "bytes",
  "clap",
@@ -1582,7 +1582,7 @@ dependencies = [
 
 [[package]]
 name = "ombrac"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "bincode",
  "blake3",
@@ -1601,7 +1601,7 @@ dependencies = [
 
 [[package]]
 name = "ombrac-client"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "arc-swap",
  "bincode",
@@ -1627,14 +1627,14 @@ dependencies = [
 
 [[package]]
 name = "ombrac-macros"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "tracing",
 ]
 
 [[package]]
 name = "ombrac-quic"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "assert_matches",
@@ -1662,7 +1662,7 @@ dependencies = [
 
 [[package]]
 name = "ombrac-server"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "bincode",
  "bytes",
@@ -1685,7 +1685,7 @@ dependencies = [
 
 [[package]]
 name = "ombrac-transport"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "async-channel",
  "auto_impl",
@@ -2385,7 +2385,7 @@ checksum = "7b2093cf4c8eb1e67749a6762251bc9cd836b6fc171623bd0a9d324d37af2417"
 
 [[package]]
 name = "tests-integration"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "bytes",
  "curl",
@@ -2402,7 +2402,7 @@ dependencies = [
 
 [[package]]
 name = "tests-support"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "bytes",
  "ombrac-transport",
