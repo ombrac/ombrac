@@ -6,11 +6,11 @@ If you installed the archive, repeat the [installation](./getting-started.md#1-i
 
 While Ombrac is below 1.0, a new minor version can change the behaviour. The changes that you may notice are listed here.
 
-## After v0.10.0
+## v0.11.0
 
-These changes are on the main branch and not released yet.
+These are the changes since v0.10.0.
 
-Clients and servers of v0.9.0 and newer work together, so you can update them one after the other. Configuration files stay valid.
+Clients and servers of v0.9.0, v0.10.0 and v0.11.0 work together, so you can update them one after the other. Configuration files stay valid.
 
 **Things that behave differently**
 
